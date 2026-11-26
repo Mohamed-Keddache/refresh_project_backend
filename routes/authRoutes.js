@@ -22,6 +22,7 @@ import {
   logoutAllDevices,
   deleteMyAccount,
   setPassword,
+  getAgeRequirements,
 } from "../controllers/authController.js";
 
 import {
@@ -35,7 +36,6 @@ import {
   googleTokenLogin,
   facebookTokenLogin,
   oauthCallbackHandler,
-  completeOAuthRecruiterSetup,
   getLinkedProviders,
   unlinkProvider,
 } from "../controllers/oauthController.js";
@@ -71,6 +71,7 @@ router.post(
 
 router.get("/check-reset-token/:token", checkResetToken);
 router.get("/companies", getCompanies);
+router.get("/age-requirements", getAgeRequirements);
 
 // ─────────────────────────────────────────────────────────
 // OAUTH PUBLIC
@@ -156,11 +157,5 @@ router.post("/logout-all-devices", auth, logoutAllDevices);
 router.get("/oauth/linked-providers", auth, getLinkedProviders);
 
 router.delete("/oauth/unlink/:provider", auth, unlinkProvider);
-
-router.post(
-  "/oauth/complete-recruiter-setup",
-  auth,
-  completeOAuthRecruiterSetup,
-);
 
 export default router;

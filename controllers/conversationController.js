@@ -12,6 +12,9 @@ import {
   emitConversationUpdate,
   emitUnreadCount,
   emitConversationClosed,
+  emitConversationReopened,
+  emitConversationClosedToUser,
+  emitConversationReopenedToUser,
 } from "../services/socketEvents.js";
 
 export const openConversation = async (req, res) => {
@@ -138,8 +141,11 @@ export const sendMessageAsRecruiter = async (req, res) => {
         .json({ msg: "Conversation introuvable ou fermée" });
     }
 
+    let wasReopened = false;
     if (conversation.isClosed) {
       conversation.isClosed = false;
+      conversation.closedReason = undefined;
+      wasReopened = true;
     }
 
     conversation.messages.push({
@@ -156,6 +162,14 @@ export const sendMessageAsRecruiter = async (req, res) => {
 
     emitNewMessage(conversationId, newMsg);
 
+    if (wasReopened) {
+      emitConversationReopened(conversationId, {
+        conversationId,
+        isClosed: false,
+        reopenedBy: "recruiter",
+      });
+    }
+
     const candidate = await Candidate.findById(conversation.candidateId);
 
     emitConversationUpdate(candidate.userId.toString(), {
@@ -168,6 +182,14 @@ export const sendMessageAsRecruiter = async (req, res) => {
     emitUnreadCount(candidate.userId.toString(), {
       conversations: conversation.unreadByCandidate,
     });
+
+    if (wasReopened) {
+      emitConversationReopenedToUser(candidate.userId, {
+        conversationId,
+        isClosed: false,
+        reopenedBy: "recruiter",
+      });
+    }
 
     await Notification.create({
       userId: candidate.userId,
@@ -330,6 +352,7 @@ export const getConversationMessages = async (req, res) => {
         select: "titre companyId",
         populate: { path: "companyId", select: "name logo" },
       })
+      .populate("applicationId", "candidateStatus recruiterStatus")
       .populate("messages.metadata.interviewId");
 
     if (!conversation) {
@@ -401,7 +424,10 @@ export const getConversationMessages = async (req, res) => {
 
     res.json({
       _id: conversation._id,
-      applicationId: conversation.applicationId,
+      applicationId:
+        conversation.applicationId?._id || conversation.applicationId,
+      applicationStatus: conversation.applicationId?.candidateStatus || null,
+
       status: conversation.status,
       isClosed: conversation.isClosed,
       context: {
@@ -481,6 +507,11 @@ export const sendMessageAsCandidate = async (req, res) => {
       userId: recruiter.userId,
       message: `Nouvelle réponse d'un candidat`,
       type: "info",
+      meta: {
+        category: "message",
+        conversationId: conversation._id,
+        applicationId: conversation.applicationId,
+      },
     });
 
     res.json({
@@ -512,6 +543,8 @@ export const getRecruiterConversationMessages = async (req, res) => {
         populate: { path: "userId", select: "nom" },
       })
       .populate("offerId", "titre")
+      .populate("applicationId", "candidateStatus recruiterStatus")
+
       .populate("messages.metadata.interviewId");
 
     if (!conversation) {
@@ -562,7 +595,10 @@ export const getRecruiterConversationMessages = async (req, res) => {
 
     res.json({
       _id: conversation._id,
-      applicationId: conversation.applicationId,
+      applicationId:
+        conversation.applicationId?._id || conversation.applicationId,
+      applicationStatus: conversation.applicationId?.candidateStatus || null,
+
       candidateId: conversation.candidateId?._id,
       offer: { titre: conversation.offerId?.titre },
       candidate: {
@@ -596,20 +632,64 @@ export const toggleChatStatus = async (req, res) => {
     const conversation = await Conversation.findOne({
       _id: conversationId,
       recruiterId: recruiter._id,
-    });
+    }).populate("offerId", "titre");
 
     if (!conversation) {
       return res.status(404).json({ msg: "Conversation introuvable" });
     }
 
-    conversation.isClosed = isClosed;
+    conversation.isClosed = !!isClosed;
+    conversation.closedReason = isClosed ? "recruiter_locked" : undefined;
     await conversation.save();
 
+    const candidateDoc = await Candidate.findById(
+      conversation.candidateId,
+    ).select("userId");
+
+    const payload = {
+      conversationId,
+      isClosed: conversation.isClosed,
+      closedBy: "recruiter",
+    };
+
     if (isClosed) {
-      emitConversationClosed(conversationId, {
-        isClosed: true,
-        closedBy: "recruiter",
-      });
+      emitConversationClosed(conversationId, payload);
+      if (candidateDoc?.userId) {
+        emitConversationClosedToUser(candidateDoc.userId, payload);
+        await Notification.create({
+          userId: candidateDoc.userId,
+          message: `Le recruteur a fermé la conversation${
+            conversation.offerId?.titre
+              ? ` concernant "${conversation.offerId.titre}"`
+              : ""
+          }.`,
+          type: "info",
+          meta: {
+            category: "message",
+            conversationId: conversation._id,
+            applicationId: conversation.applicationId,
+          },
+        });
+      }
+    } else {
+      emitConversationReopened(conversationId, payload);
+      if (candidateDoc?.userId) {
+        emitConversationReopenedToUser(candidateDoc.userId, payload);
+        await Notification.create({
+          userId: candidateDoc.userId,
+          message: `Le recruteur a réouvert la conversation${
+            conversation.offerId?.titre
+              ? ` concernant "${conversation.offerId.titre}"`
+              : ""
+          }.`,
+          type: "info",
+          meta: {
+            category: "message",
+            conversationId: conversation._id,
+            applicationId: conversation.applicationId,
+          },
+        });
+      }
     }
 
     res.json({

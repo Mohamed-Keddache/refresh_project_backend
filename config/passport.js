@@ -153,6 +153,8 @@ async function handleOAuthUser(profile, provider) {
     nom: displayName,
     email,
     motDePasse: hashedPassword,
+    hasPassword: false, // ← ajouter
+    tokenVersion: 0, // ← ajouter
     role: "candidat",
     emailVerified: true,
     accountStatus: "active",

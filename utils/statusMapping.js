@@ -9,6 +9,8 @@ export const RECRUITER_TO_CANDIDATE_STATUS = {
   pending_feedback: "en_cours",
   shortlisted: "en_cours", // Le candidat ne sait pas qu'il est shortlisté
   retenue: "retenue",
+  pending_admin_hire: "pending_admin_hire",
+
   embauche: "embauchee",
   offer_declined: "en_cours", // On ne veut pas que le candidat voie "refusé"
   refusee: "non_retenue",

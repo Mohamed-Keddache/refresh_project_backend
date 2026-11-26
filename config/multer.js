@@ -1,64 +1,83 @@
 import multer from "multer";
 import path from "path";
 
-// Use memory storage for Cloudinary uploads
 const memoryStorage = multer.memoryStorage();
 
-// File filter for CVs
-const fileFilterCV = (req, file, cb) => {
-  const allowed = [".pdf", ".doc", ".docx"];
-  const ext = path.extname(file.originalname).toLowerCase();
+const IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".webp"];
+const DOC_EXTS = [".pdf", ".doc", ".docx"];
 
-  if (!allowed.includes(ext)) {
+const fileFilterCV = (req, file, cb) => {
+  const ext = path.extname(file.originalname).toLowerCase();
+  if (!DOC_EXTS.includes(ext)) {
     return cb(new Error("Seulement PDF, DOC ou DOCX autorisés"));
   }
   cb(null, true);
 };
 
-// File filter for images
 const fileFilterImage = (req, file, cb) => {
-  const allowed = [".jpg", ".jpeg", ".png", ".webp"];
   const ext = path.extname(file.originalname).toLowerCase();
-
-  if (!allowed.includes(ext)) {
+  if (!IMAGE_EXTS.includes(ext)) {
     return cb(new Error("Seulement JPG, JPEG, PNG ou WEBP autorisés"));
   }
   cb(null, true);
 };
 
-// File filter for attachments (both images and documents)
 const fileFilterAttachments = (req, file, cb) => {
-  const allowed = [".pdf", ".doc", ".docx", ".jpg", ".jpeg", ".png", ".webp"];
+  const allowed = [...DOC_EXTS, ...IMAGE_EXTS];
   const ext = path.extname(file.originalname).toLowerCase();
-
   if (!allowed.includes(ext)) {
     return cb(new Error("Type de fichier non autorisé"));
   }
   cb(null, true);
 };
 
-// CV upload middleware
 export const uploadCV = multer({
   storage: memoryStorage,
   fileFilter: fileFilterCV,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+  limits: { fileSize: 5 * 1024 * 1024 },
 });
 
-// Image upload middleware
 export const uploadImage = multer({
   storage: memoryStorage,
   fileFilter: fileFilterImage,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+  limits: { fileSize: 5 * 1024 * 1024 },
 });
 
-// Attachments upload middleware
 export const uploadAttachments = multer({
   storage: memoryStorage,
   fileFilter: fileFilterAttachments,
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+  limits: { fileSize: 10 * 1024 * 1024 },
 });
 
-// Error handler for multer
+/**
+ * Identity documents (ANEM registration / senior permission).
+ * IMAGES ONLY — two named fields.
+ */
+export const uploadIdCards = multer({
+  storage: memoryStorage,
+  fileFilter: fileFilterImage,
+  limits: { fileSize: 5 * 1024 * 1024, files: 2 },
+}).fields([
+  { name: "idCardFront", maxCount: 1 },
+  { name: "idCardBack", maxCount: 1 },
+]);
+
+/**
+ * ANEM "Bulletin" uploaded by the ADMIN when approving a candidate registration.
+ * PDF or image.
+ */
+export const uploadBulletin = multer({
+  storage: memoryStorage,
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (![".pdf", ...IMAGE_EXTS].includes(ext)) {
+      return cb(new Error("Seulement PDF, JPG, JPEG, PNG ou WEBP autorisés"));
+    }
+    cb(null, true);
+  },
+  limits: { fileSize: 8 * 1024 * 1024 },
+}).single("bulletin");
+
 export const handleMulterError = (err, req, res, next) => {
   if (err instanceof multer.MulterError) {
     if (err.code === "LIMIT_FILE_SIZE") {
@@ -66,6 +85,9 @@ export const handleMulterError = (err, req, res, next) => {
     }
     if (err.code === "LIMIT_FILE_COUNT") {
       return res.status(400).json({ msg: "Trop de fichiers" });
+    }
+    if (err.code === "LIMIT_UNEXPECTED_FILE") {
+      return res.status(400).json({ msg: "Champ de fichier inattendu" });
     }
     return res.status(400).json({ msg: err.message });
   }
@@ -75,4 +97,11 @@ export const handleMulterError = (err, req, res, next) => {
   next();
 };
 
-export default { uploadCV, uploadImage, uploadAttachments, handleMulterError };
+export default {
+  uploadCV,
+  uploadImage,
+  uploadAttachments,
+  uploadIdCards,
+  uploadBulletin,
+  handleMulterError,
+};

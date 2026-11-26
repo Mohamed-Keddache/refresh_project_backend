@@ -19,17 +19,8 @@ const experienceSchema = new mongoose.Schema({
 });
 
 const skillSchema = new mongoose.Schema({
-  rawText: {
-    type: String,
-    required: true,
-    trim: true,
-  },
-  normalizedText: {
-    type: String,
-    required: true,
-    trim: true,
-    lowercase: true,
-  },
+  rawText: { type: String, required: true, trim: true },
+  normalizedText: { type: String, required: true, trim: true, lowercase: true },
   level: {
     type: String,
     enum: ["beginner", "intermediate", "expert", "unset"],
@@ -40,20 +31,9 @@ const skillSchema = new mongoose.Schema({
     ref: "Skill",
     default: null,
   },
-  officialSkillName: {
-    type: String,
-    default: null,
-  },
-  domain: {
-    type: String,
-    default: null,
-    trim: true,
-  },
-  subDomain: {
-    type: String,
-    default: null,
-    trim: true,
-  },
+  officialSkillName: { type: String, default: null },
+  domain: { type: String, default: null, trim: true },
+  subDomain: { type: String, default: null, trim: true },
   clusterId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "SkillCluster",
@@ -64,21 +44,10 @@ const skillSchema = new mongoose.Schema({
     enum: ["exact", "alias", "promoted", "unmatched"],
     default: "unmatched",
   },
-  isVisibleToRecruiters: {
-    type: Boolean,
-    default: true,
-  },
-  isFlagged: {
-    type: Boolean,
-    default: false,
-  },
-  flagReason: {
-    type: String,
-  },
-  addedAt: {
-    type: Date,
-    default: Date.now,
-  },
+  isVisibleToRecruiters: { type: Boolean, default: true },
+  isFlagged: { type: Boolean, default: false },
+  flagReason: { type: String },
+  addedAt: { type: Date, default: Date.now },
   mappingHistory: [
     {
       previousOfficialId: { type: mongoose.Schema.Types.ObjectId },
@@ -101,11 +70,15 @@ const candidateSchema = new mongoose.Schema(
     },
 
     dateOfBirth: { type: Date },
-    bio: { type: String, maxLength: 1000 },
-    gender: {
+    dateOfBirthLocked: { type: Boolean, default: false },
+    ageStatus: {
       type: String,
-      enum: ["homme", "femme"],
+      enum: ["ok", "underage_locked", "blocked", "senior"],
+      default: "ok",
     },
+
+    bio: { type: String, maxLength: 1000 },
+    gender: { type: String, enum: ["homme", "femme"] },
 
     residence: {
       wilaya: { type: String },
@@ -120,7 +93,6 @@ const candidateSchema = new mongoose.Schema(
     },
 
     desiredPosition: { type: String },
-
     desiredJobTypes: [
       {
         type: String,
@@ -135,7 +107,46 @@ const candidateSchema = new mongoose.Schema(
         ],
       },
     ],
-    // ANEM section
+
+    // --- Employment / job-seeking state ---
+    rechercheActif: { type: Boolean, default: false },
+    isWorking: { type: Boolean, default: false },
+    employment: {
+      companyId: { type: mongoose.Schema.Types.ObjectId, ref: "Company" },
+      companyNameSnapshot: { type: String },
+      hiredByRecruiterId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Recruiter",
+      },
+      hiredByRecruiterNameSnapshot: { type: String },
+      hiredAt: { type: Date },
+    },
+
+    // --- Senior (50+) permission-to-apply flow ---
+    seniorPermission: {
+      status: {
+        type: String,
+        enum: [
+          "not_requested",
+          "pending",
+          "granted",
+          "rejected",
+          "correction_requested",
+        ],
+        default: "not_requested",
+      },
+      idCardFront: { type: String },
+      idCardBack: { type: String },
+      submittedAt: { type: Date },
+      grantedAt: { type: Date },
+      grantedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+      rejectionReason: { type: String },
+      correctionRequestedFields: [{ type: String }],
+      correctionMessage: { type: String },
+      correctionRequestedAt: { type: Date },
+      autoGranted: { type: Boolean, default: false },
+    },
+
     anem: {
       registrationId: {
         type: mongoose.Schema.Types.ObjectId,
@@ -148,6 +159,7 @@ const candidateSchema = new mongoose.Schema(
           "draft",
           "pending",
           "pending_verification",
+          "pending_correction",
           "in_progress",
           "registered",
           "failed",
@@ -161,6 +173,10 @@ const candidateSchema = new mongoose.Schema(
       declinedAnem: { type: Boolean, default: false },
       declinedAt: { type: Date },
       lastStatusUpdate: { type: Date },
+      bulletinUrl: { type: String },
+      officialDateOfBirth: { type: Date },
+      officialNom: { type: String },
+      archivedBySeniority: { type: Boolean, default: false },
     },
 
     profilePicture: { type: String },
@@ -193,12 +209,7 @@ const candidateSchema = new mongoose.Schema(
     experiences: [experienceSchema],
     education: [educationSchema],
 
-    skillTrustScore: {
-      type: Number,
-      default: 100,
-      min: 0,
-      max: 100,
-    },
+    skillTrustScore: { type: Number, default: 100, min: 0, max: 100 },
   },
   { timestamps: true },
 );
@@ -210,5 +221,10 @@ candidateSchema.index({ "skills.officialSkillId": 1 });
 candidateSchema.index({ "skills.normalizedText": 1 });
 candidateSchema.index({ "skills.isVisibleToRecruiters": 1 });
 candidateSchema.index({ "skills.domain": 1 });
+candidateSchema.index({ rechercheActif: 1 });
+candidateSchema.index({ isWorking: 1 });
+candidateSchema.index({ ageStatus: 1 });
+candidateSchema.index({ "employment.companyId": 1 });
+candidateSchema.index({ "seniorPermission.status": 1 });
 
 export default mongoose.model("Candidate", candidateSchema);

@@ -1,6 +1,16 @@
 import Notification from "../models/Notification.js";
 import { emitNotificationCount } from "../services/socketEvents.js";
 
+const CATEGORY_ALIASES = {
+  message: ["message"],
+  interview: ["interview"],
+  application: ["application", "hire"],
+  offer: ["offer"],
+  status_request: ["status_request", "employment"],
+  company: ["company", "company_request"],
+  anem: ["anem"],
+};
+
 export const getMyNotifications = async (req, res) => {
   try {
     const { page = 1, limit = 20 } = req.query;
@@ -59,9 +69,6 @@ export const markAsRead = async (req, res) => {
   }
 };
 
-// ══════════════════════════════════════════════════════════════
-// FEATURE 2.1: Marquer toutes les notifications comme lues
-// ══════════════════════════════════════════════════════════════
 export const markAllAsRead = async (req, res) => {
   try {
     const result = await Notification.updateMany(
@@ -80,9 +87,37 @@ export const markAllAsRead = async (req, res) => {
   }
 };
 
-// ══════════════════════════════════════════════════════════════
-// FEATURE 2.1: Supprimer une notification
-// ══════════════════════════════════════════════════════════════
+export const markCategoryAsRead = async (req, res) => {
+  try {
+    const { category } = req.body;
+    const categories = CATEGORY_ALIASES[category];
+
+    if (!categories) {
+      return res.status(400).json({
+        msg: "Catégorie invalide",
+        allowed: Object.keys(CATEGORY_ALIASES),
+      });
+    }
+
+    const result = await Notification.updateMany(
+      {
+        userId: req.user.id,
+        lu: false,
+        "meta.category": { $in: categories },
+      },
+      { lu: true },
+    );
+
+    if (result.modifiedCount > 0) {
+      await emitNotificationCount(req.user.id);
+    }
+
+    res.json({ modifiedCount: result.modifiedCount, category });
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
 export const deleteNotification = async (req, res) => {
   try {
     const notification = await Notification.findOneAndDelete({

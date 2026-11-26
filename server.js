@@ -23,9 +23,13 @@ import supportRoutes from "./routes/supportRoutes.js";
 import announcementRoutes from "./routes/announcementRoutes.js";
 
 import recruiterRoutes from "./routes/recruiterRoutes.js";
+import companyRequestRoutes from "./routes/companyRequestRoutes.js";
+
 import adminRoutes from "./routes/adminRoutes.js";
 import anemRoutes from "./routes/anemRoutes.js";
 import candidateAnemRoutes from "./routes/candidateAnemRoutes.js";
+import statusRequestRoutes from "./routes/statusRequestRoutes.js";
+
 import recruitmentRoutes from "./routes/recruitmentRoutes.js";
 
 const app = express();
@@ -117,8 +121,10 @@ async function startServer() {
     app.use("/api/support", supportRoutes);
     app.use("/api/announcements", announcementRoutes);
     app.use("/api/candidate-anem", candidateAnemRoutes);
+    app.use("/api/status-requests", statusRequestRoutes);
 
     app.use("/api/recruiters", recruiterRoutes);
+    app.use("/api/company-requests", companyRequestRoutes);
     app.use("/api/admin", adminRoutes);
     app.use("/api/anem", anemRoutes);
     app.use("/api/recruitment", recruitmentRoutes);
@@ -298,7 +304,19 @@ function startScheduledTasks() {
     } catch (err) {
       console.error("⏰ ANEM fast cooldown check error:", err.message);
     }
+
+    try {
+      const { postFinishedInterviewMessages } =
+        await import("./controllers/recruitmentFlowController.js");
+      const finished = await postFinishedInterviewMessages();
+      if (finished > 0) {
+        console.log(`⏰ Entretiens terminés annoncés : ${finished}`);
+      }
+    } catch (err) {
+      console.error("⏰ finished interviews error:", err.message);
+    }
   };
+
   setInterval(runAnemCooldownCheck, 30 * 1000);
   setTimeout(runAnemCooldownCheck, 3000);
 

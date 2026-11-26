@@ -1,15 +1,11 @@
+// routes/adminRoutes.js
 import express from "express";
 import auth from "../middleware/auth.js";
 import { authRole } from "../middleware/roles.js";
 import Admin from "../models/Admin.js";
+import { uploadAttachments, handleMulterError } from "../config/multer.js";
 
 import {
-  getRecruiters,
-  validateRecruiter,
-  rejectRecruiter,
-  requestRecruiterDocuments,
-  requestMultipleValidationItems,
-  cancelValidationRequest,
   getAllUsers,
   banUser,
   unBanUser,
@@ -21,14 +17,6 @@ import {
   suspendAdmin,
   updateAdminPermissions,
   updateAdminLabel,
-  getPendingCompanies,
-  validateCompany,
-  rejectCompany,
-  getCompanyDetailsAdmin,
-  getAllCompanies,
-  getPendingOffers,
-  approveOffer,
-  rejectOffer,
   deleteOfferAdmin,
   getManualSelectionOffers,
   proposeCandidateToOffer,
@@ -36,14 +24,27 @@ import {
   getGlobalStats,
   getTrends,
   getAdminLogs,
-  createCompanyByAdmin,
-  getCompanyRecruiters,
-  assignCompanyAdmin,
-  removeCompanyAdmin,
-  updateCompanyByAdmin,
   getOfferDetailsAdmin,
   updateOfferByAdmin,
 } from "../controllers/adminController.js";
+
+import {
+  getCounts as getCompanyRequestCounts,
+  getRequests as getCompanyRequests,
+  getRequestDetails as getCompanyRequestDetails,
+  requestInfo as requestCompanyRequestInfo,
+  approveRequest as approveCompanyRequest,
+  rejectRequest as rejectCompanyRequest,
+} from "../controllers/adminCompanyRequestController.js";
+
+import {
+  getCompanies,
+  getCompanyStats,
+  getCompanyDetails,
+  suspend as suspendCompanyEndpoint,
+  unsuspend as unsuspendCompanyEndpoint,
+  remove as deleteCompanyEndpoint,
+} from "../controllers/adminCompanyController.js";
 
 import {
   getSkills,
@@ -91,9 +92,9 @@ import {
   toggleStorageMode,
   setAnemCooldown,
   getAnemCooldown,
+  getCandidateAgeSettingsAdmin,
+  setCandidateAgeSettings,
 } from "../controllers/adminSettingsController.js";
-
-import { uploadAttachments } from "../config/multer.js";
 
 const router = express.Router();
 
@@ -102,7 +103,6 @@ router.use(auth, authRole(["admin"]));
 const requirePermission = (permission) => async (req, res, next) => {
   try {
     const admin = await Admin.findOne({ userId: req.user.id });
-
     if (!admin) return res.status(403).json({ msg: "Admin introuvable" });
     if (admin.status !== "active")
       return res.status(403).json({ msg: "Compte admin suspendu" });
@@ -113,7 +113,6 @@ const requirePermission = (permission) => async (req, res, next) => {
         code: "PERMISSION_DENIED",
       });
     }
-
     req.admin = admin;
     next();
   } catch (err) {
@@ -121,49 +120,73 @@ const requirePermission = (permission) => async (req, res, next) => {
   }
 };
 
-////////////////////////////////////////////////////
-// STATS
-////////////////////////////////////////////////////
+/* ============================================================
+   STATISTIQUES
+   ============================================================ */
 router.get("/stats/global", requirePermission("viewStats"), getGlobalStats);
 router.get("/stats/trends", requirePermission("viewStats"), getTrends);
 
-////////////////////////////////////////////////////
-// RECRUTEURS
-////////////////////////////////////////////////////
+/* ============================================================
+   DEMANDES D'ENTREPRISE (adhésion / création / déclaration ANEM)
+   ============================================================ */
 router.get(
-  "/recruteurs",
-  requirePermission("validateRecruiters"),
-  getRecruiters,
+  "/company-requests/counts",
+  requirePermission("validateCompanies"),
+  getCompanyRequestCounts,
 );
-router.put(
-  "/recruteurs/valider/:id",
-  requirePermission("validateRecruiters"),
-  validateRecruiter,
+router.get(
+  "/company-requests",
+  requirePermission("validateCompanies"),
+  getCompanyRequests,
 );
-router.put(
-  "/recruteurs/rejeter/:id",
-  requirePermission("validateRecruiters"),
-  rejectRecruiter,
-);
-router.post(
-  "/recruteurs/:recruiterId/request-documents",
-  requirePermission("validateRecruiters"),
-  requestRecruiterDocuments,
+router.get(
+  "/company-requests/:id",
+  requirePermission("validateCompanies"),
+  getCompanyRequestDetails,
 );
 router.post(
-  "/recruteurs/:recruiterId/request-multiple",
-  requirePermission("validateRecruiters"),
-  requestMultipleValidationItems,
+  "/company-requests/:id/request-info",
+  requirePermission("validateCompanies"),
+  uploadAttachments.array("documents", 5),
+  handleMulterError,
+  requestCompanyRequestInfo,
 );
-router.put(
-  "/recruteurs/:id/cancel-request",
-  requirePermission("validateRecruiters"),
-  cancelValidationRequest,
+router.post(
+  "/company-requests/:id/approve",
+  requirePermission("validateCompanies"),
+  approveCompanyRequest,
+);
+router.post(
+  "/company-requests/:id/reject",
+  requirePermission("validateCompanies"),
+  rejectCompanyRequest,
 );
 
-////////////////////////////////////////////////////
-// USERS
-////////////////////////////////////////////////////
+/* ============================================================
+   ENTREPRISES — surveillance
+   ============================================================ */
+router.get("/companies/stats", requirePermission("viewStats"), getCompanyStats);
+router.get("/companies", requirePermission("viewStats"), getCompanies);
+router.get("/companies/:id", requirePermission("viewStats"), getCompanyDetails);
+router.post(
+  "/companies/:id/suspend",
+  requirePermission("validateCompanies"),
+  suspendCompanyEndpoint,
+);
+router.post(
+  "/companies/:id/unsuspend",
+  requirePermission("validateCompanies"),
+  unsuspendCompanyEndpoint,
+);
+router.delete(
+  "/companies/:id",
+  requirePermission("validateCompanies"),
+  deleteCompanyEndpoint,
+);
+
+/* ============================================================
+   UTILISATEURS
+   ============================================================ */
 router.get("/users", getAllUsers);
 router.put("/users/ban/:id", requirePermission("banUsers"), banUser);
 router.put("/users/unban/:id", requirePermission("banUsers"), unBanUser);
@@ -173,9 +196,9 @@ router.post(
   sendMessageToUser,
 );
 
-////////////////////////////////////////////////////
-// ADMINS
-////////////////////////////////////////////////////
+/* ============================================================
+   ADMINISTRATEURS
+   ============================================================ */
 router.get("/admins", requirePermission("viewStats"), getAllAdmins);
 router.post("/admins", requirePermission("createAdmin"), createAdmin);
 router.put(
@@ -195,74 +218,9 @@ router.put(
 );
 router.delete("/admins/:id", requirePermission("deleteAdmin"), deleteAdmin);
 
-////////////////////////////////////////////////////
-// ENTREPRISES (ORDER FIXED)
-////////////////////////////////////////////////////
-
-// Static routes
-router.get(
-  "/entreprises/all",
-  requirePermission("validateCompanies"),
-  getAllCompanies,
-);
-router.get(
-  "/entreprises/en-attente",
-  requirePermission("validateCompanies"),
-  getPendingCompanies,
-);
-router.post(
-  "/entreprises/create",
-  requirePermission("validateCompanies"),
-  createCompanyByAdmin,
-);
-router.post(
-  "/entreprises/assign-admin",
-  requirePermission("validateCompanies"),
-  assignCompanyAdmin,
-);
-router.put(
-  "/entreprises/valider/:id",
-  requirePermission("validateCompanies"),
-  validateCompany,
-);
-router.put(
-  "/entreprises/rejeter/:id",
-  requirePermission("validateCompanies"),
-  rejectCompany,
-);
-router.delete(
-  "/entreprises/remove-admin/:recruiterId",
-  requirePermission("validateCompanies"),
-  removeCompanyAdmin,
-);
-
-// Nested param routes
-router.get(
-  "/entreprises/:companyId/recruiters",
-  requirePermission("validateCompanies"),
-  getCompanyRecruiters,
-);
-
-// Generic param routes LAST
-router.get(
-  "/entreprises/:companyId",
-  requirePermission("validateCompanies"),
-  getCompanyDetailsAdmin,
-);
-router.put(
-  "/entreprises/:id",
-  requirePermission("validateCompanies"),
-  updateCompanyByAdmin,
-);
-
-////////////////////////////////////////////////////
-// OFFRES (ORDER SAFE)
-////////////////////////////////////////////////////
-router.get(
-  "/offres/en-attente",
-  requirePermission("validateOffers"),
-  getPendingOffers,
-);
+/* ============================================================
+   OFFRES (validation = pipeline ANEM uniquement)
+   ============================================================ */
 router.get(
   "/offres/manuelles",
   requirePermission("proposeCandidates"),
@@ -273,16 +231,10 @@ router.post(
   requirePermission("proposeCandidates"),
   proposeCandidateToOffer,
 );
-
-router.put(
-  "/offres/:id/approve",
+router.get(
+  "/offres/:id/details",
   requirePermission("validateOffers"),
-  approveOffer,
-);
-router.put(
-  "/offres/:id/reject",
-  requirePermission("validateOffers"),
-  rejectOffer,
+  getOfferDetailsAdmin,
 );
 router.put(
   "/offres/:id/update",
@@ -294,29 +246,24 @@ router.put(
   requirePermission("validateOffers"),
   toggleOfferVisibility,
 );
-router.get(
-  "/offres/:id/details",
-  requirePermission("validateOffers"),
-  getOfferDetailsAdmin,
-);
 router.delete(
   "/offres/:id",
   requirePermission("validateOffers"),
   deleteOfferAdmin,
 );
 
-////////////////////////////////////////////////////
-// CANDIDATES
-////////////////////////////////////////////////////
+/* ============================================================
+   CANDIDATS
+   ============================================================ */
 router.get(
   "/candidates/:id",
   requirePermission("viewStats"),
   getCandidateDetailsAdmin,
 );
 
-////////////////////////////////////////////////////
-// ANNOUNCEMENTS
-////////////////////////////////////////////////////
+/* ============================================================
+   ANNONCES
+   ============================================================ */
 router.get(
   "/announcements",
   requirePermission("manageAnnouncements"),
@@ -338,9 +285,9 @@ router.delete(
   deleteAnnouncement,
 );
 
-////////////////////////////////////////////////////
-// SUPPORT TICKETS
-////////////////////////////////////////////////////
+/* ============================================================
+   SUPPORT
+   ============================================================ */
 router.get(
   "/tickets",
   requirePermission("handleSupportTickets"),
@@ -368,14 +315,14 @@ router.put(
   closeTicket,
 );
 
-////////////////////////////////////////////////////
-// LOGS
-////////////////////////////////////////////////////
+/* ============================================================
+   LOGS
+   ============================================================ */
 router.get("/logs", requirePermission("viewLogs"), getAdminLogs);
 
-////////////////////////////////////////////////////
-// SETTINGS
-////////////////////////////////////////////////////
+/* ============================================================
+   PARAMÈTRES
+   ============================================================ */
 router.get("/settings", getAllSettings);
 router.get("/settings/category/:category", getSettingsByCategory);
 router.get("/settings/email-verification-mode", getEmailVerificationMode);
@@ -397,10 +344,16 @@ router.post(
   requirePermission("editAdminPermissions"),
   setAnemCooldown,
 );
+router.get("/settings/candidate-age", getCandidateAgeSettingsAdmin);
+router.post(
+  "/settings/candidate-age",
+  requirePermission("editAdminPermissions"),
+  setCandidateAgeSettings,
+);
 
-////////////////////////////////////////////////////
-// SKILLS (ALREADY CORRECT)
-////////////////////////////////////////////////////
+/* ============================================================
+   COMPÉTENCES
+   ============================================================ */
 router.get(
   "/skills/stats",
   requirePermission("viewStats"),
@@ -416,7 +369,6 @@ router.put(
   requirePermission("editAdminPermissions"),
   updateSkillSettings,
 );
-
 router.get(
   "/skills/clusters/trending",
   requirePermission("validateOffers"),
@@ -462,7 +414,6 @@ router.post(
   requirePermission("validateOffers"),
   unflagCluster,
 );
-
 router.get(
   "/skills/feedback",
   requirePermission("validateOffers"),
@@ -473,7 +424,6 @@ router.post(
   requirePermission("validateOffers"),
   reviewSkillFeedback,
 );
-
 router.get("/skills", requirePermission("viewStats"), getSkills);
 router.post("/skills", requirePermission("validateOffers"), createSkill);
 router.put("/skills/:id", requirePermission("validateOffers"), updateSkill);

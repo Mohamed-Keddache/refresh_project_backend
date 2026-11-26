@@ -1,22 +1,32 @@
-// routes/candidateAnemRoutes.js
 import express from "express";
 import auth from "../middleware/auth.js";
 import { authRole } from "../middleware/roles.js";
 import Admin from "../models/Admin.js";
-
-// Candidate endpoints
 import {
+  uploadIdCards,
+  uploadBulletin,
+  handleMulterError,
+} from "../config/multer.js";
+
+import {
+  // Candidate
   getCandidateAnemStatus,
   markAnemInfoSeen,
   declineCandidateAnem,
   resetCandidateAnemDecline,
   submitCandidateAnemId,
   startCandidateRegistration,
+  uploadCandidateIdCards,
   saveCandidateRegistrationStep,
   submitCandidateRegistration,
+  resubmitAfterCorrection,
   getCandidateRegistrationForm,
-  // Admin endpoints
+  submitSeniorPermission,
+  resubmitSeniorPermission,
+
+  // Admin
   getCandidateAnemDemandes,
+  getCandidateCorrectionQueue,
   getCandidateDemandeDetails,
   getCandidatePendingAnemIds,
   assignCandidateDemande,
@@ -26,14 +36,20 @@ import {
   rejectCandidateAnemId,
   markCandidateRegistered,
   markCandidateAnemFailed,
+  requestCandidateAnemCorrection,
   addCandidateAnemAdminNote,
+  deleteCandidateDemande,
+  getSeniorPermissionRequests,
+  grantSeniorPermission,
+  rejectSeniorPermission,
+  requestSeniorPermissionCorrection,
   getCandidateAnemStats,
   getCandidateAnemNewCount,
 } from "../controllers/candidateAnemController.js";
 
 const router = express.Router();
 
-// ============ CANDIDATE ROUTES ============
+/* ================= CANDIDATE ================= */
 
 router.get("/status", auth, authRole(["candidat"]), getCandidateAnemStatus);
 router.post("/info-seen", auth, authRole(["candidat"]), markAnemInfoSeen);
@@ -45,15 +61,30 @@ router.post(
   resetCandidateAnemDecline,
 );
 
-// Self-declared ID
-router.post("/submit-id", auth, authRole(["candidat"]), submitCandidateAnemId);
+// Self-declared ANEM ID (multipart: anemId + idCardFront + idCardBack)
+router.post(
+  "/submit-id",
+  auth,
+  authRole(["candidat"]),
+  uploadIdCards,
+  handleMulterError,
+  submitCandidateAnemId,
+);
 
-// Site registration flow
+// Site registration form
 router.post(
   "/start-registration",
   auth,
   authRole(["candidat"]),
   startCandidateRegistration,
+);
+router.post(
+  "/id-cards",
+  auth,
+  authRole(["candidat"]),
+  uploadIdCards,
+  handleMulterError,
+  uploadCandidateIdCards,
 );
 router.post(
   "/save-step",
@@ -67,6 +98,12 @@ router.post(
   authRole(["candidat"]),
   submitCandidateRegistration,
 );
+router.post(
+  "/resubmit-correction",
+  auth,
+  authRole(["candidat"]),
+  resubmitAfterCorrection,
+);
 router.get(
   "/registration-form",
   auth,
@@ -74,19 +111,32 @@ router.get(
   getCandidateRegistrationForm,
 );
 
-// ============ ADMIN ROUTES ============
+// Senior (50+) permission-to-apply
+router.post(
+  "/senior/submit",
+  auth,
+  authRole(["candidat"]),
+  uploadIdCards,
+  handleMulterError,
+  submitSeniorPermission,
+);
+router.post(
+  "/senior/resubmit",
+  auth,
+  authRole(["candidat"]),
+  uploadIdCards,
+  handleMulterError,
+  resubmitSeniorPermission,
+);
+
+/* ================= ADMIN ================= */
 
 const requireCandidateAnemPermission = async (req, res, next) => {
   try {
     const admin = await Admin.findOne({ userId: req.user.id });
-
-    if (!admin) {
-      return res.status(403).json({ msg: "Admin introuvable" });
-    }
-
-    if (admin.status !== "active") {
+    if (!admin) return res.status(403).json({ msg: "Admin introuvable" });
+    if (admin.status !== "active")
       return res.status(403).json({ msg: "Compte admin suspendu" });
-    }
 
     const hasPermission =
       admin.label === "super_admin" ||
@@ -107,117 +157,96 @@ const requireCandidateAnemPermission = async (req, res, next) => {
   }
 };
 
-// Stats
+const adminGuard = [auth, authRole(["admin"]), requireCandidateAnemPermission];
+
+router.get("/admin/stats", ...adminGuard, getCandidateAnemStats);
+router.get("/admin/demandes/count", ...adminGuard, getCandidateAnemNewCount);
+router.get("/admin/demandes", ...adminGuard, getCandidateAnemDemandes);
+router.get("/admin/corrections", ...adminGuard, getCandidateCorrectionQueue);
+router.get("/admin/pending-ids", ...adminGuard, getCandidatePendingAnemIds);
+
+// Senior permission queue
 router.get(
-  "/admin/stats",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
-  getCandidateAnemStats,
+  "/admin/senior-permissions",
+  ...adminGuard,
+  getSeniorPermissionRequests,
+);
+router.post(
+  "/admin/senior-permissions/:candidateId/grant",
+  ...adminGuard,
+  grantSeniorPermission,
+);
+router.post(
+  "/admin/senior-permissions/:candidateId/reject",
+  ...adminGuard,
+  rejectSeniorPermission,
+);
+router.post(
+  "/admin/senior-permissions/:candidateId/request-correction",
+  ...adminGuard,
+  requestSeniorPermissionCorrection,
 );
 
-router.get(
-  "/admin/demandes/count",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
-  getCandidateAnemNewCount,
-);
-
-// Demandes list and detail
-router.get(
-  "/admin/demandes",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
-  getCandidateAnemDemandes,
-);
-
+// Per-demande (keep AFTER the static admin routes above)
 router.get(
   "/admin/demandes/:demandeId",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
+  ...adminGuard,
   getCandidateDemandeDetails,
 );
-
-// Pending IDs
-router.get(
-  "/admin/pending-ids",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
-  getCandidatePendingAnemIds,
-);
-
-// Assignment
 router.post(
   "/admin/demandes/:demandeId/assign",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
+  ...adminGuard,
   assignCandidateDemande,
 );
-
-// Status changes
 router.post(
   "/admin/demandes/:demandeId/in-progress",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
+  ...adminGuard,
   markCandidateDemandeInProgress,
 );
-
-// PDF data
 router.get(
   "/admin/demandes/:demandeId/pdf-data",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
+  ...adminGuard,
   getCandidateAnemPdfData,
 );
 
-// Approve / Reject ID
 router.post(
   "/admin/demandes/:demandeId/approve-id",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
+  ...adminGuard,
+  uploadBulletin,
+  handleMulterError,
   approveCandidateAnemId,
 );
-
 router.post(
   "/admin/demandes/:demandeId/reject-id",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
+  ...adminGuard,
   rejectCandidateAnemId,
 );
-
-// Register / Fail
 router.post(
   "/admin/demandes/:demandeId/register",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
+  ...adminGuard,
+  uploadBulletin,
+  handleMulterError,
   markCandidateRegistered,
 );
-
 router.post(
   "/admin/demandes/:demandeId/fail",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
+  ...adminGuard,
   markCandidateAnemFailed,
 );
-
-// Notes
+router.post(
+  "/admin/demandes/:demandeId/request-correction",
+  ...adminGuard,
+  requestCandidateAnemCorrection,
+);
 router.post(
   "/admin/demandes/:demandeId/note",
-  auth,
-  authRole(["admin"]),
-  requireCandidateAnemPermission,
+  ...adminGuard,
   addCandidateAnemAdminNote,
+);
+router.delete(
+  "/admin/demandes/:demandeId",
+  ...adminGuard,
+  deleteCandidateDemande,
 );
 
 export default router;

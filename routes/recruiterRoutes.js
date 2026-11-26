@@ -1,35 +1,43 @@
+// routes/recruiterRoutes.js
 import express from "express";
 import auth from "../middleware/auth.js";
 import { optionalAuth } from "../middleware/optionalAuth.js";
 import { authRole } from "../middleware/roles.js";
 import { requireEmailVerification } from "../middleware/requireEmailVerification.js";
-// AJOUT : uploadAttachments ici
-import { uploadImage, uploadAttachments } from "../config/multer.js";
+import { uploadAttachments } from "../config/multer.js";
+import {
+  loadRecruiter,
+  requireCompleteProfile,
+  requireCompanyMembership,
+  requireCompanyAnem,
+} from "../middleware/companyGuards.js";
 
-// === ANCIENS CONTROLLERS ===
 import {
   getRecruiterById,
+  completeRecruiterProfile,
+  getRecruiterProfileEndpoint,
+  updateRecruiterProfile,
+  getRecruiterDashboard,
+  getRecruiterBadgeCounts,
+  getMyCompany,
+  searchJoinableCompanies,
+  updateCompanyDetails,
+  getCompanyTeam,
+  getCompanyEmployees,
+  getCompanyOffers,
+  leaveCompany,
   createOffer,
   getMyOffers,
-  updateOffer,
-  deactivateOffer,
-  updateRecruiterProfile,
-  updateCompanyDetails,
-  getRecruiterDashboard,
-  getRecruiterProfileEndpoint,
-  getCompanyTeam,
-  getOfferStats,
-  submitValidationResponse,
-  getCandidateFullProfile,
   getMyOffersWithStats,
   getRecruiterOfferDetails,
-  completeRecruiterOnboarding,
+  updateOffer,
+  deactivateOffer,
+  getOfferStats,
+  getCandidateFullProfile,
 } from "../controllers/recruiterController.js";
 
-// === NOUVEAUX CONTROLLERS ===
 import {
-  getOfferApplications, // La nouvelle version
-  //getAllApplications,
+  getOfferApplications,
   markAsSeen,
   updateRecruiterStatus,
   toggleStarred,
@@ -54,51 +62,90 @@ import {
 
 const router = express.Router();
 
-// Routes publiques
+/* Public */
 router.get("/public/:id", optionalAuth, getRecruiterById);
 
-// Middleware Auth
 router.use(auth, authRole(["recruteur"]));
-router.post("/onboarding", completeRecruiterOnboarding);
-// --- ROUTES GESTION COMPTE & OFFRES (Inchangées) ---
+
+/* Compte & onboarding */
+router.get("/badge-counts", getRecruiterBadgeCounts);
+router.post("/onboarding/profile", completeRecruiterProfile);
 router.get("/profile", getRecruiterProfileEndpoint);
 router.put("/profile", updateRecruiterProfile);
-router.get("/candidates/:candidateId", getCandidateFullProfile);
 router.get("/dashboard", getRecruiterDashboard);
 
+/* Entreprise */
+router.get("/companies/search", loadRecruiter, searchJoinableCompanies);
+router.get("/company", loadRecruiter, getMyCompany);
+router.put(
+  "/company",
+  loadRecruiter,
+  requireCompleteProfile,
+  requireCompanyMembership,
+  updateCompanyDetails,
+);
+router.get(
+  "/company/team",
+  loadRecruiter,
+  requireCompanyMembership,
+  getCompanyTeam,
+);
+router.get(
+  "/company/employees",
+  loadRecruiter,
+  requireCompanyMembership,
+  getCompanyEmployees,
+);
+router.get(
+  "/company/offers",
+  loadRecruiter,
+  requireCompanyMembership,
+  getCompanyOffers,
+);
 router.post(
-  "/validation-response",
-  uploadAttachments.array("documents", 5),
-  submitValidationResponse,
+  "/company/leave",
+  loadRecruiter,
+  requireCompanyMembership,
+  leaveCompany,
 );
 
-router.post("/offers", requireEmailVerification, createOffer);
+/* Candidats */
+router.get("/candidates/:candidateId", getCandidateFullProfile);
+
+/* Offres */
+router.post(
+  "/offers",
+  requireEmailVerification,
+  loadRecruiter,
+  requireCompleteProfile,
+  requireCompanyMembership,
+  requireCompanyAnem,
+  createOffer,
+);
 router.get("/my-offers", getMyOffers);
+router.get("/my-offers-stats", getMyOffersWithStats);
 router.get("/offers/:id", getRecruiterOfferDetails);
 router.put("/offers/:id", updateOffer);
 router.put("/offers/:id/deactivate", deactivateOffer);
 router.get("/offers/:offerId/stats", getOfferStats);
 
-router.put("/company", updateCompanyDetails);
-router.get("/company/team", getCompanyTeam);
-
-// 1. Candidatures (Gestion avancée)
-router.get("/offers/:offerId/applications", getOfferApplications); // Nouvelle version riche
-//router.get("/applications", getAllApplications); legacy
+/* Candidatures */
 router.get("/applications/advanced", getAllApplicationsAdvanced);
+router.get("/offers/:offerId/applications", getOfferApplications);
+router.put("/offers/:offerId/mark-all-seen", markAllOfferApplicationsAsSeen);
 router.put("/applications/:applicationId/seen", markAsSeen);
-router.put("/applications/:applicationId/status", updateRecruiterStatus); // Nouvelle méthode (workflow complet)
+router.put("/applications/:applicationId/status", updateRecruiterStatus);
 router.put("/applications/:applicationId/star", toggleStarred);
 router.put("/applications/:applicationId/notes", updateNotes);
 
-// 2. Entretiens (Modèle Interview)
+/* Entretiens */
 router.get("/interviews/grouped", getRecruiterInterviewsGrouped);
 router.get("/interviews", getRecruiterInterviews);
 router.get("/interviews/:interviewId", getRecruiterInterviewById);
 
-// 3. Conversations
+/* Conversations */
 router.get("/conversations", getRecruiterConversations);
-
+router.get("/conversations/:conversationId", getRecruiterConversationMessages);
 router.post("/applications/:applicationId/conversation", openConversation);
 router.post(
   "/conversations/:conversationId/messages",
@@ -106,14 +153,5 @@ router.post(
   sendMessageAsRecruiter,
 );
 router.put("/conversations/:conversationId/status", toggleChatStatus);
-
-// Offres avec stats enrichies
-router.get("/my-offers-stats", getMyOffersWithStats);
-
-// Marquer toutes les candidatures d'une offre comme vues
-router.put("/offers/:offerId/mark-all-seen", markAllOfferApplicationsAsSeen);
-
-// Détail d'une conversation (messages)
-router.get("/conversations/:conversationId", getRecruiterConversationMessages);
 
 export default router;

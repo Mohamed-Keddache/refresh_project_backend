@@ -1,4 +1,4 @@
-// === models/Recruiter.js ===
+// models/Recruiter.js
 import mongoose from "mongoose";
 
 const recruiterSchema = new mongoose.Schema(
@@ -9,99 +9,44 @@ const recruiterSchema = new mongoose.Schema(
       required: true,
       unique: true,
     },
+
+    /* ---------- Profil professionnel (onboarding, étape unique) ---------- */
+    position: { type: String },
+    telephone: { type: String },
+    wilaya: { type: String },
+    profileCompletedAt: { type: Date },
+
+    /* ---------- Rattachement entreprise ---------- */
     companyId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Company",
+      default: null,
     },
-
-    telephone: { type: String },
-    position: { type: String },
-
-    status: {
+    joinedCompanyAt: { type: Date },
+    /** Comment ce recruteur a rejoint l'entreprise courante. */
+    joinedVia: {
       type: String,
-      enum: [
-        "incomplete",
-        "pending_validation",
-        "pending_documents",
-        "pending_info",
-        "pending_info_and_documents",
-        "pending_revalidation",
-        "validated",
-        "rejected",
-      ],
-      default: "incomplete",
+      enum: ["created", "joined", "declared"],
     },
 
-    rejectionReason: String,
-
-    validationRequests: [
+    /* ---------- Historique des rattachements ---------- */
+    companyHistory: [
       {
-        type: {
+        companyId: { type: mongoose.Schema.Types.ObjectId, ref: "Company" },
+        companyNameSnapshot: { type: String },
+        joinedAt: { type: Date },
+        leftAt: { type: Date },
+        reason: {
           type: String,
-          enum: ["document", "information", "clarification"],
+          enum: [
+            "left_by_recruiter",
+            "account_deleted",
+            "company_deleted_by_admin",
+            "removed_by_admin",
+          ],
         },
-        message: String,
-        requiredFields: [String],
-        requiredDocuments: Number,
-        response: {
-          text: String,
-          documents: [String],
-          submittedAt: Date,
-        },
-        status: {
-          type: String,
-          enum: ["pending", "submitted", "approved", "rejected"],
-          default: "pending",
-        },
-        createdAt: { type: Date, default: Date.now },
-        reviewedAt: Date,
-        reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
       },
     ],
-
-    permissions: {
-      postJobs: { type: Boolean, default: true },
-      reviewCandidates: { type: Boolean, default: true },
-      scheduleInterviews: { type: Boolean, default: true },
-      manageTeam: { type: Boolean, default: false },
-      editCompany: { type: Boolean, default: false },
-    },
-
-    isAdmin: { type: Boolean, default: false },
-
-    anem: {
-      registrationId: {
-        type: mongoose.Schema.Types.ObjectId,
-        ref: "AnemRegistration",
-      },
-
-      status: {
-        type: String,
-        enum: [
-          "not_started",
-          "draft",
-          "pending",
-          "pending_verification",
-          "in_progress",
-          "registered",
-          "failed",
-          "rejected",
-        ],
-        default: "not_started",
-      },
-
-      anemId: { type: String },
-
-      registeredAt: { type: Date },
-
-      hasSeenAnemModal: { type: Boolean, default: false },
-      modalSeenAt: { type: Date },
-
-      declinedAnem: { type: Boolean, default: false },
-      declinedAt: { type: Date },
-
-      lastStatusUpdate: { type: Date },
-    },
 
     favoriteCandidates: [
       {
@@ -110,55 +55,64 @@ const recruiterSchema = new mongoose.Schema(
         notes: String,
       },
     ],
-
-    invitedBy: { type: mongoose.Schema.Types.ObjectId, ref: "Recruiter" },
-    invitedAt: Date,
   },
   { timestamps: true },
 );
 
-recruiterSchema.index({ userId: 1 });
 recruiterSchema.index({ companyId: 1 });
-recruiterSchema.index({ status: 1 });
-recruiterSchema.index({ "anem.status": 1 });
-recruiterSchema.index({ "anem.anemId": 1 });
+recruiterSchema.index({ userId: 1 });
 
-recruiterSchema.methods.canPerformActions = function () {
-  return this.status === "validated";
+/* ============================================================
+   MÉTHODES
+   ============================================================ */
+
+/** Le profil professionnel est-il complet ? Revérifié à chaque demande. */
+recruiterSchema.methods.hasCompleteProfile = function () {
+  return !!(
+    this.position?.trim() &&
+    this.telephone?.trim() &&
+    this.wilaya?.trim()
+  );
 };
 
-recruiterSchema.methods.hasPendingRequests = function () {
-  return this.validationRequests.some((r) => r.status === "pending");
+/** Champs manquants, pour afficher le formulaire de complétion. */
+recruiterSchema.methods.missingProfileFields = function () {
+  const missing = [];
+  if (!this.position?.trim()) missing.push("position");
+  if (!this.telephone?.trim()) missing.push("telephone");
+  if (!this.wilaya?.trim()) missing.push("wilaya");
+  return missing;
 };
 
-recruiterSchema.methods.isAnemRegistered = function () {
-  return this.anem.status === "registered" && !!this.anem.anemId;
+/** Membre actif d'une entreprise. */
+recruiterSchema.methods.isMember = function () {
+  return !!this.companyId;
 };
 
-recruiterSchema.methods.canCreateAnemOffer = function () {
-  return this.anem.status === "registered" && this.anem.anemId;
-};
-
-recruiterSchema.methods.shouldShowAnemModal = function (offerCount) {
-  if (offerCount === 0 && !this.anem.hasSeenAnemModal) {
-    return { show: true, reason: "first_offer" };
-  }
-  return { show: false, reason: null };
-};
-
-recruiterSchema.methods.updateAnemStatus = async function (
-  newStatus,
-  anemId = null,
+/** Clôture le rattachement courant et l'archive. */
+recruiterSchema.methods.detachFromCompany = function (
+  reason = "left_by_recruiter",
+  companyNameSnapshot = undefined,
 ) {
-  this.anem.status = newStatus;
-  this.anem.lastStatusUpdate = new Date();
-
-  if (newStatus === "registered" && anemId) {
-    this.anem.anemId = anemId;
-    this.anem.registeredAt = new Date();
+  if (this.companyId) {
+    this.companyHistory.push({
+      companyId: this.companyId,
+      companyNameSnapshot,
+      joinedAt: this.joinedCompanyAt,
+      leftAt: new Date(),
+      reason,
+    });
   }
+  this.companyId = null;
+  this.joinedCompanyAt = undefined;
+  this.joinedVia = undefined;
+};
 
-  await this.save();
+/** Rattache le recruteur à une entreprise. */
+recruiterSchema.methods.attachToCompany = function (companyId, via = "joined") {
+  this.companyId = companyId;
+  this.joinedCompanyAt = new Date();
+  this.joinedVia = via;
 };
 
 export default mongoose.model("Recruiter", recruiterSchema);

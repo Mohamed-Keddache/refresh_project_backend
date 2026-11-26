@@ -1,147 +1,128 @@
-//recruitmentRoutes.js
+// routes/recruitmentRoutes.js
 import express from "express";
 import auth from "../middleware/auth.js";
 import { authRole } from "../middleware/roles.js";
 import { requireEmailVerification } from "../middleware/requireEmailVerification.js";
-import { validators } from "../middleware/validate.js";
-import AnemOffer from "../models/AnemOffer.js";
 
 import {
-  // Phase 1
-  initiateContact,
+  // Phase 1 — first contact
   getPredefinedMessages,
-  // Phase 2
+  initiateContact,
+  // Phase 2 — interview proposal
   proposeInterview,
-  // Phase 3
+  // Phase 3 — candidate responses
   acceptInterview,
   proposeAlternativeDate,
   declineInterview,
-  // Phase 4
-  cancelInterviewByRecruiter,
   cancelInterviewByCandidate,
+  // Phase 4 — recruiter reschedule / cancel
+  cancelInterviewByRecruiter,
   rescheduleByRecruiter,
   acceptAlternativeDate,
   markInterviewCompleted,
-  // Phase 5
+  // Phase 5 — feedback
   submitInterviewFeedback,
-  // Phase 6
+  // Phase 6 — hire
   proposeHire,
   cancelHireOffer,
+  removeHire,
   acceptHire,
   declineHire,
-  // Phase 7
+  // Phase 7 — cleanup
   getOtherActiveApplications,
   withdrawAllOtherApplications,
-  // Phase 9
+  // Phase 8/9 — closure & hires list
   closeOffer,
-  // Gestion embauchés
   getMyHires,
-  removeHire,
+  // History maintenance
   deleteOrphanedConversation,
+  deleteApplicationFromHistory,
 } from "../controllers/recruitmentFlowController.js";
 
 const router = express.Router();
 
-// ============================================
-// ROUTES RECRUTEUR
-// ============================================
-const recruiterAuth = [auth, authRole(["recruteur"])];
+router.use(auth);
 
-// Phase 1 : Premier contact
-router.get("/predefined-messages", ...recruiterAuth, getPredefinedMessages);
-router.post("/contact/:applicationId", ...recruiterAuth, initiateContact);
+const recruiterOnly = authRole(["recruteur"]);
+const candidateOnly = authRole(["candidat"]);
 
-// Phase 2 : Proposer un entretien
-router.post("/interviews/:applicationId", ...recruiterAuth, proposeInterview);
+/* ================= RECRUITER ================= */
 
-// Phase 4 : Actions recruteur sur entretien
+router.get("/predefined-messages", recruiterOnly, getPredefinedMessages);
+router.post(
+  "/contact/:applicationId",
+  recruiterOnly,
+  requireEmailVerification,
+  initiateContact,
+);
+
+router.post("/interviews/:applicationId", recruiterOnly, proposeInterview);
 router.put(
   "/interviews/:interviewId/cancel-by-recruiter",
-  ...recruiterAuth,
+  recruiterOnly,
   cancelInterviewByRecruiter,
 );
 router.put(
   "/interviews/:interviewId/reschedule",
-  ...recruiterAuth,
+  recruiterOnly,
   rescheduleByRecruiter,
 );
 router.put(
   "/interviews/:interviewId/accept-alternative",
-  ...recruiterAuth,
+  recruiterOnly,
   acceptAlternativeDate,
 );
 router.put(
   "/interviews/:interviewId/mark-completed",
-  ...recruiterAuth,
+  recruiterOnly,
   markInterviewCompleted,
 );
-
-// Phase 5 : Feedback
 router.post(
   "/interviews/:interviewId/feedback",
-  ...recruiterAuth,
+  recruiterOnly,
   submitInterviewFeedback,
 );
 
-// Phase 6 : Embauche (recruteur)
-router.post("/hire/:applicationId", ...recruiterAuth, proposeHire);
-router.put("/hire/:applicationId/cancel", ...recruiterAuth, cancelHireOffer);
-router.put("/hire/:applicationId/remove", ...recruiterAuth, removeHire);
+router.post("/hire/:applicationId", recruiterOnly, proposeHire);
+router.put("/hire/:applicationId/cancel", recruiterOnly, cancelHireOffer);
+router.put("/hire/:applicationId/remove", recruiterOnly, removeHire);
 
-// Phase 9 : Clôture offre
-router.post("/offers/:offerId/close", ...recruiterAuth, closeOffer);
-
-// Gestion embauchés
-router.get("/my-hires", ...recruiterAuth, getMyHires);
+router.post("/offers/:offerId/close", recruiterOnly, closeOffer);
+router.get("/my-hires", recruiterOnly, getMyHires);
 
 router.delete(
   "/conversations/:conversationId/orphaned",
-  ...recruiterAuth,
+  recruiterOnly,
   deleteOrphanedConversation,
 );
-
-// ============================================
-// ROUTES CANDIDAT
-// ============================================
-const candidateAuth = [auth, authRole(["candidat"])];
-
-// Phase 3 : Réponse candidat à l'entretien
-router.put(
-  "/interviews/:interviewId/accept",
-  ...candidateAuth,
-  acceptInterview,
+router.delete(
+  "/applications/:applicationId/history",
+  recruiterOnly,
+  deleteApplicationFromHistory,
 );
+
+/* ================= CANDIDATE ================= */
+
+router.put("/interviews/:interviewId/accept", candidateOnly, acceptInterview);
+router.put("/interviews/:interviewId/decline", candidateOnly, declineInterview);
 router.put(
   "/interviews/:interviewId/propose-alternative",
-  ...candidateAuth,
+  candidateOnly,
   proposeAlternativeDate,
 );
 router.put(
-  "/interviews/:interviewId/decline",
-  ...candidateAuth,
-  declineInterview,
-);
-
-// Phase 4 : Annulation par candidat
-router.put(
   "/interviews/:interviewId/cancel-by-candidate",
-  ...candidateAuth,
+  candidateOnly,
   cancelInterviewByCandidate,
 );
 
-// Phase 6 : Embauche (candidat)
-router.put("/hire/:applicationId/accept", ...candidateAuth, acceptHire);
-router.put("/hire/:applicationId/decline", ...candidateAuth, declineHire);
+router.put("/hire/:applicationId/accept", candidateOnly, acceptHire);
+router.put("/hire/:applicationId/decline", candidateOnly, declineHire);
 
-// Phase 7 : Nettoyage
-router.get(
-  "/my-other-applications",
-  ...candidateAuth,
-  getOtherActiveApplications,
-);
+router.get("/my-other-applications", candidateOnly, getOtherActiveApplications);
 router.post(
   "/withdraw-all-others",
-  ...candidateAuth,
+  candidateOnly,
   withdrawAllOtherApplications,
 );
 

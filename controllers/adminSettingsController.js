@@ -262,3 +262,79 @@ export const getAnemCooldown = async (req, res) => {
     res.status(500).json({ msg: err.message });
   }
 };
+/* ============================================================
+   CANDIDATE AGE SETTINGS
+   ============================================================ */
+
+export const getCandidateAgeSettingsAdmin = async (req, res) => {
+  try {
+    const [minAge, seniorThreshold, blockedAge] = await Promise.all([
+      SystemSettings.getSetting("candidate_min_age", 19),
+      SystemSettings.getSetting("candidate_senior_threshold_age", 50),
+      SystemSettings.getSetting("candidate_blocked_age", 100),
+    ]);
+    res.json({
+      minAge: Number(minAge),
+      seniorThreshold: Number(seniorThreshold),
+      blockedAge: Number(blockedAge),
+    });
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+export const setCandidateAgeSettings = async (req, res) => {
+  try {
+    const { minAge, seniorThreshold, blockedAge } = req.body;
+
+    const min = Number(minAge);
+    const senior = Number(seniorThreshold);
+    const blocked = Number(blockedAge);
+
+    if ([min, senior, blocked].some((n) => isNaN(n) || n <= 0)) {
+      return res
+        .status(400)
+        .json({ msg: "Toutes les valeurs doivent être des nombres positifs." });
+    }
+    if (!(min < senior && senior < blocked)) {
+      return res.status(400).json({
+        msg: "Les valeurs doivent respecter : âge minimum < seuil senior < âge bloqué.",
+      });
+    }
+    if (min < 15 || blocked > 130) {
+      return res
+        .status(400)
+        .json({ msg: "Valeurs hors des limites raisonnables." });
+    }
+
+    await Promise.all([
+      SystemSettings.setSetting(
+        "candidate_min_age",
+        min,
+        "Âge minimum requis pour créer un compte candidat",
+        req.user.id,
+      ),
+      SystemSettings.setSetting(
+        "candidate_senior_threshold_age",
+        senior,
+        "Âge à partir duquel la permission spéciale remplace l'inscription ANEM",
+        req.user.id,
+      ),
+      SystemSettings.setSetting(
+        "candidate_blocked_age",
+        blocked,
+        "Âge à partir duquel le candidat ne peut plus postuler",
+        req.user.id,
+      ),
+    ]);
+
+    res.json({
+      msg: "Paramètres d'âge mis à jour.",
+      minAge: min,
+      seniorThreshold: senior,
+      blockedAge: blocked,
+    });
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};

@@ -32,6 +32,7 @@ const applicationSchema = new mongoose.Schema(
         "en_cours",
         "entretien",
         "retenue",
+        "pending_admin_hire",
         "embauchee",
         "non_retenue",
         "retiree",
@@ -53,6 +54,7 @@ const applicationSchema = new mongoose.Schema(
         "pending_feedback",
         "shortlisted",
         "retenue",
+        "pending_admin_hire",
         "embauche",
         "offer_declined",
         "refusee",
@@ -64,9 +66,6 @@ const applicationSchema = new mongoose.Schema(
 
     cvUrl: { type: String, required: true },
     coverLetter: { type: String },
-
-    isRepostulation: { type: Boolean, default: false },
-    repostulationCount: { type: Number, default: 0 },
 
     offerSnapshot: {
       titre: String,
@@ -99,6 +98,8 @@ const applicationSchema = new mongoose.Schema(
     dateDecision: Date,
     withdrawnAt: Date,
     withdrawReason: String,
+    deletedByRecruiter: { type: Boolean, default: false },
+    deletedByRecruiterAt: { type: Date },
 
     // Hire flow dates
     hireOfferedAt: Date,

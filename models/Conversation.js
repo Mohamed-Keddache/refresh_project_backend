@@ -27,6 +27,8 @@ const messageSchema = new mongoose.Schema({
       "hire_offer",
       "hire_response",
       "hire_cancelled",
+      "hire_pending_admin",
+      "employment_update",
       "rejection",
       "system",
       "closure",

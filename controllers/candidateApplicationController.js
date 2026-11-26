@@ -4,6 +4,13 @@ import Conversation from "../models/Conversation.js";
 import Candidate from "../models/Candidate.js";
 import Notification from "../models/Notification.js";
 import Offer from "../models/Offer.js";
+import User from "../models/User.js";
+import { calculateProfileCompletion } from "../utils/profileCompletion.js";
+import {
+  getFullEligibility,
+  REASON_MESSAGES,
+} from "../utils/candidateEligibility.js";
+import StatusRequest from "../models/StatusRequest.js";
 
 // ══════════════════════════════════════════════════════════════
 // FEATURE 2.4: Ajout du paramètre `search` pour filtrer les candidatures
@@ -249,6 +256,14 @@ export const withdrawApplication = async (req, res) => {
       "non_retenue",
       "embauchee",
     ];
+
+    if (application.candidateStatus === "pending_admin_hire") {
+      return res.status(400).json({
+        msg: "Votre embauche est en cours de validation par l'administration. Vous ne pouvez pas retirer cette candidature.",
+        code: "HIRE_PENDING_ADMIN",
+      });
+    }
+
     if (terminalStatuses.includes(application.candidateStatus)) {
       if (application.candidateStatus === "embauchee") {
         return res.status(400).json({
@@ -350,7 +365,10 @@ export const withdrawApplication = async (req, res) => {
       });
     }
 
-    res.json({ msg: "Candidature retirée avec succès" });
+    res.json({
+      msg: "Candidature retirée. Attention : vous ne pourrez plus postuler à cette offre.",
+      isDefinitive: true,
+    });
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
@@ -436,11 +454,37 @@ export const checkApplicationStatus = async (req, res) => {
     if (!candidate) return res.status(404).json({ msg: "Profil introuvable" });
 
     const { offerId } = req.params;
+    const user = await User.findById(req.user.id);
+    const completion = calculateProfileCompletion(candidate, user);
+    const eligibility = await getFullEligibility(candidate, user, completion);
+
+    const eligibilityPayload = {
+      canApply: eligibility.canApply,
+      reasonCode: eligibility.reasonCode,
+      message: eligibility.reasonCode
+        ? REASON_MESSAGES[eligibility.reasonCode]
+        : null,
+      missing: eligibility.missing || [],
+      ageStatus: candidate.ageStatus,
+      rechercheActif: candidate.rechercheActif,
+      isWorking: candidate.isWorking,
+      anemStatus: candidate.anem?.status || "not_started",
+      seniorPermissionStatus:
+        candidate.seniorPermission?.status || "not_requested",
+    };
+
+    if (eligibility.reasonCode === "RECHERCHE_ACTIF_OFF") {
+      const active = await StatusRequest.findOne({
+        candidateId: candidate._id,
+        status: { $in: ["pending", "awaiting_recruiter"] },
+      }).select("_id type status");
+      eligibilityPayload.activeStatusRequest = active || null;
+    }
 
     const application = await Application.findOne({
-      offerId: offerId,
+      offerId,
       candidateId: candidate._id,
-    }).populate("offerId", "allowRepostulation");
+    }).lean();
 
     if (!application) {
       return res.json({
@@ -448,8 +492,11 @@ export const checkApplicationStatus = async (req, res) => {
         status: null,
         canCancel: false,
         canWithdraw: false,
-        canRepostulate: false,
-        action: "apply",
+        canApply: eligibility.canApply,
+        isClosedForever: false,
+        closureMessage: null,
+        action: eligibility.canApply ? "apply" : "not_eligible",
+        eligibility: eligibilityPayload,
       });
     }
 
@@ -457,57 +504,86 @@ export const checkApplicationStatus = async (req, res) => {
 
     let canCancel = false;
     let canWithdraw = false;
-    let canRepostulate = false;
+    let canApply = false;
+    let isClosedForever = false;
+    let closureMessage = null;
     let action = "none";
 
-    if (
-      candidateStatus === "envoyee" &&
-      !seenByRecruiter &&
-      recruiterStatus === "nouvelle"
-    ) {
-      canCancel = true;
-      action = "cancel";
-    }
+    switch (candidateStatus) {
+      case "envoyee":
+        if (!seenByRecruiter && recruiterStatus === "nouvelle") {
+          canCancel = true;
+          action = "cancel";
+        } else {
+          canWithdraw = true;
+          action = "withdraw";
+        }
+        break;
 
-    const isEnCours =
-      ["en_cours"].includes(candidateStatus) ||
-      (candidateStatus === "envoyee" && seenByRecruiter);
-    if (isEnCours) {
-      canWithdraw = true;
-      action = "withdraw";
-    }
+      case "en_cours":
+      case "entretien":
+        canWithdraw = true;
+        action = "withdraw";
+        break;
 
-    if (["retiree", "cancelled"].includes(candidateStatus)) {
-      const allowRepost = application.offerId?.allowRepostulation;
+      case "retenue":
+        action = "hire_offer";
+        break;
 
-      if (allowRepost !== false) {
-        canRepostulate = true;
-        action = candidateStatus === "cancelled" ? "apply" : "repostulate";
-      } else {
-        action = "disabled";
-      }
-    }
+      case "pending_admin_hire":
+        action = "pending_admin_hire";
+        break;
 
-    if (["retenue", "non_retenue"].includes(candidateStatus)) {
-      action = "finished";
+      case "embauchee":
+        isClosedForever = true;
+        action = "hired";
+        break;
+
+      case "cancelled":
+        // Annulée avant lecture : le candidat peut repostuler normalement
+        canApply = eligibility.canApply;
+        action = eligibility.canApply ? "apply" : "not_eligible";
+        break;
+
+      case "retiree":
+        isClosedForever = true;
+        action = "closed_withdrawn";
+        closureMessage =
+          "Vous avez retiré cette candidature après consultation par le recruteur. Vous ne pouvez plus postuler à cette offre.";
+        break;
+
+      case "non_retenue":
+        isClosedForever = true;
+        action = "closed_rejected";
+        closureMessage =
+          "Votre candidature n'a pas été retenue. Vous ne pouvez plus postuler à cette offre.";
+        break;
+
+      default:
+        action = "none";
     }
 
     res.json({
-      hasApplied: true,
+      hasApplied: candidateStatus !== "cancelled",
       applicationId: application._id,
       status: candidateStatus,
-      recruiterStatus: recruiterStatus,
-      seenByRecruiter: seenByRecruiter,
+      recruiterStatus,
+      seenByRecruiter,
+      datePostulation: application.datePostulation,
       canCancel,
       canWithdraw,
-      canRepostulate,
+      canApply,
+      isClosedForever,
+      closureMessage,
       action,
-      allowRepostulation: application.offerId.allowRepostulation,
+      eligibility: eligibilityPayload,
     });
   } catch (err) {
+    console.error("checkApplicationStatus error:", err);
     res.status(500).json({ msg: err.message });
   }
 };
+
 // ─────────────────────────────────────────────────────────────
 // Sidebar badge counts (conversations w/ unread, interviews needing
 // response, applications needing attention). Cheap aggregate queries.

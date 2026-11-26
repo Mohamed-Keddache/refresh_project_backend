@@ -141,6 +141,7 @@ const interviewSchema = new mongoose.Schema(
     },
 
     // Rappels
+    finishedMessageSentAt: Date,
     reminderSentToCandidate: { type: Boolean, default: false },
     reminderSentToRecruiter: { type: Boolean, default: false },
     reminderSentAt: Date,

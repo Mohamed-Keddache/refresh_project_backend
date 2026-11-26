@@ -40,7 +40,7 @@ export const getOfferApplications = async (req, res) => {
       return res.status(404).json({ msg: "Offre introuvable" });
     }
 
-    let query = { offerId };
+    let query = { offerId, deletedByRecruiter: { $ne: true } };
 
     if (status && status !== "all") {
       query.recruiterStatus = status;
@@ -225,19 +225,41 @@ export const updateRecruiterStatus = async (req, res) => {
       return res.status(403).json({ msg: "Non autorisé" });
     }
 
+    // Terminal / admin-owned states can never be changed manually.
+    const LOCKED = [
+      "pending_admin_hire",
+      "embauche",
+      "retiree_par_candidat",
+      "annulee_par_candidat",
+    ];
+    if (LOCKED.includes(application.recruiterStatus)) {
+      return res.status(400).json({
+        msg:
+          application.recruiterStatus === "pending_admin_hire"
+            ? "L'embauche est en cours de validation par l'administration."
+            : "Cette candidature est clôturée.",
+        code: "STATUS_LOCKED",
+      });
+    }
+
+    // "retenue" (hire offer) is NEVER set here — use proposeHire instead.
     const validTransitions = {
       nouvelle: ["consultee", "preselection", "refusee"],
       consultee: ["preselection", "en_discussion", "refusee"],
       preselection: ["en_discussion", "entretien_planifie", "refusee"],
       en_discussion: ["preselection", "entretien_planifie", "refusee"],
       entretien_planifie: ["entretien_termine", "refusee"],
-      entretien_termine: ["retenue", "refusee", "entretien_planifie"],
+      entretien_termine: ["shortlisted", "entretien_planifie", "refusee"],
+      pending_feedback: ["shortlisted", "refusee"],
+      shortlisted: ["entretien_planifie", "refusee"],
+      offer_declined: ["shortlisted", "refusee"],
+      refusee: [],
     };
 
     const allowed = validTransitions[application.recruiterStatus] || [];
     if (!allowed.includes(status)) {
       return res.status(400).json({
-        msg: `Transition non autorisée de "${application.recruiterStatus}" vers "${status}"`,
+        msg: `Transition non autorisée de "${application.recruiterStatus}" vers "${status}". Pour proposer une embauche, utilisez le bouton « Embaucher ».`,
       });
     }
 
@@ -249,7 +271,7 @@ export const updateRecruiterStatus = async (req, res) => {
       application.recruiterNotes = notes;
     }
 
-    if (status === "retenue" || status === "refusee") {
+    if (status === "refusee") {
       application.dateDecision = new Date();
     }
 
@@ -266,6 +288,13 @@ export const updateRecruiterStatus = async (req, res) => {
     });
 
     await application.save();
+
+    // Keep the offer counter honest (refusals leave the active set).
+    if (status === "refusee") {
+      const { syncNombreCandidatures } =
+        await import("./recruitmentFlowController.js");
+      await syncNombreCandidatures(application.offerId._id);
+    }
 
     // ▶ FIX: Si refusée, envoyer le message dans la conversation
     if (status === "refusee") {
@@ -288,15 +317,27 @@ export const updateRecruiterStatus = async (req, res) => {
         await conversation.save();
 
         // Émettre via socket
-        const { emitNewMessage, emitConversationClosed } =
-          await import("../services/socketEvents.js");
+        const {
+          emitNewMessage,
+          emitConversationClosed,
+          emitConversationClosedToUser,
+        } = await import("../services/socketEvents.js");
         const lastMsg = conversation.messages[conversation.messages.length - 1];
-        emitNewMessage(conversation._id.toString(), lastMsg);
-        emitConversationClosed(conversation._id.toString(), {
+        const closePayload = {
+          conversationId: conversation._id.toString(),
           isClosed: true,
           closedBy: "recruiter",
           reason: "application_rejected",
-        });
+        };
+        emitNewMessage(conversation._id.toString(), lastMsg);
+        emitConversationClosed(conversation._id.toString(), closePayload);
+
+        const candidateForClose = await Candidate.findById(
+          application.candidateId,
+        ).select("userId");
+        if (candidateForClose?.userId) {
+          emitConversationClosedToUser(candidateForClose.userId, closePayload);
+        }
       }
     }
 
@@ -313,7 +354,25 @@ export const updateRecruiterStatus = async (req, res) => {
         userId: candidate.userId,
         message: statusMessages[status],
         type: status === "retenue" ? "validation" : "info",
+        meta: { category: "application", applicationId: application._id },
       });
+    }
+    // Real-time: garder la liste des candidatures du candidat à jour
+    try {
+      const candidateDoc = await Candidate.findById(
+        application.candidateId,
+      ).select("userId");
+      if (candidateDoc?.userId) {
+        const { emitApplicationUpdate } =
+          await import("../services/socketEvents.js");
+        emitApplicationUpdate(candidateDoc.userId.toString(), {
+          _id: application._id,
+          candidateStatus: application.candidateStatus,
+          offerTitle: application.offerId.titre,
+        });
+      }
+    } catch (e) {
+      console.error("emitApplicationUpdate failed:", e.message);
     }
 
     res.json({
@@ -392,6 +451,7 @@ export const getAllApplicationsAdvanced = async (req, res) => {
     const {
       status,
       offerId,
+      candidateId,
       starred,
       hasConversation,
       conversationActive,
@@ -406,7 +466,10 @@ export const getAllApplicationsAdvanced = async (req, res) => {
       recruteurId: recruiter._id,
     }).distinct("_id");
 
-    let query = { offerId: { $in: myOfferIds } };
+    let query = {
+      offerId: { $in: myOfferIds },
+      deletedByRecruiter: { $ne: true },
+    };
 
     if (status && status !== "all") {
       query.recruiterStatus = status;
@@ -414,6 +477,10 @@ export const getAllApplicationsAdvanced = async (req, res) => {
     if (offerId) {
       query.offerId = offerId;
     }
+    if (candidateId) {
+      query.candidateId = candidateId;
+    }
+
     if (starred === "true") {
       query.isStarred = true;
     }

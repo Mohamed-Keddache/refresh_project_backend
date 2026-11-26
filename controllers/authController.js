@@ -16,6 +16,13 @@ import {
 } from "../services/emailService.js";
 
 import { generateToken } from "../utils/generateToken.js";
+import StatusRequest from "../models/StatusRequest.js";
+import {
+  getCandidateAgeSettings,
+  computeAge,
+  getMinAgeReachedAt,
+  resolveCandidateEligibility,
+} from "../utils/candidateEligibility.js";
 
 // ─── HELPER: contexte requête pour notifications ───
 const getRequestContext = (req) => ({
@@ -48,21 +55,6 @@ const notifyPasswordChange = async (user, action, req, logoutAll) => {
   }
 };
 
-function getRecruiterStatusMessage(status) {
-  const messages = {
-    incomplete: "Veuillez compléter votre profil recruteur pour continuer.",
-    pending_validation:
-      "Votre compte est en attente de validation par un administrateur.",
-    pending_documents:
-      "Des documents vous ont été demandés. Veuillez les fournir.",
-    pending_info: "Des informations complémentaires vous ont été demandées.",
-    pending_info_and_documents:
-      "Des informations et des documents vous ont été demandés.",
-    pending_revalidation: "Vos réponses sont en cours d'examen.",
-  };
-  return messages[status] || "Statut en attente.";
-}
-
 export const register = async (req, res) => {
   try {
     const { nom, email, motDePasse, role } = req.body;
@@ -72,13 +64,56 @@ export const register = async (req, res) => {
       return res.status(400).json({ msg: "Email déjà utilisé" });
     }
 
+    /* ------------------------------------------------------------
+       HARD AGE GATE — an underage person cannot create an account.
+       ------------------------------------------------------------ */
+    let candidateDob = null;
+    let candidateGender = null;
+
+    if (role === "candidat") {
+      const { dateOfBirth, gender } = req.body;
+      const { minAge } = await getCandidateAgeSettings();
+
+      if (!dateOfBirth) {
+        return res.status(400).json({
+          msg: "La date de naissance est requise.",
+          code: "DOB_REQUIRED",
+        });
+      }
+
+      const dob = new Date(dateOfBirth);
+      if (isNaN(dob.getTime()) || dob > new Date()) {
+        return res.status(400).json({ msg: "Date de naissance invalide." });
+      }
+
+      const age = computeAge(dob);
+      if (age === null || age > 120) {
+        return res.status(400).json({ msg: "Date de naissance invalide." });
+      }
+
+      if (age < minAge) {
+        const eligibleAt = getMinAgeReachedAt(dob, minAge);
+        return res.status(403).json({
+          msg: `Vous devez avoir au moins ${minAge} ans pour créer un compte sur cette plateforme. Revenez lorsque vous aurez ${minAge} ans.`,
+          code: "UNDERAGE_SIGNUP_BLOCKED",
+          minAge,
+          eligibleAt,
+        });
+      }
+
+      candidateDob = dob;
+      if (gender && ["homme", "femme"].includes(gender)) {
+        candidateGender = gender;
+      }
+    }
+
     const hash = await bcrypt.hash(motDePasse, 12);
 
     const user = await User.create({
       nom,
       email: email.toLowerCase(),
       motDePasse: hash,
-      hasPassword: true, // compte classique : possède un vrai mot de passe
+      hasPassword: true,
       tokenVersion: 0,
       role,
       emailVerified: false,
@@ -87,15 +122,19 @@ export const register = async (req, res) => {
 
     try {
       if (role === "recruteur") {
-        await Recruiter.create({ userId: user._id, status: "incomplete" });
+        await Recruiter.create({ userId: user._id });
       } else if (role === "candidat") {
-        const { dateOfBirth, gender } = req.body;
-        const candidateData = { userId: user._id };
-        if (dateOfBirth) candidateData.dateOfBirth = new Date(dateOfBirth);
-        if (gender && ["homme", "femme"].includes(gender)) {
-          candidateData.gender = gender;
-        }
-        await Candidate.create(candidateData);
+        const candidate = new Candidate({
+          userId: user._id,
+          dateOfBirth: candidateDob,
+          rechercheActif: false,
+          isWorking: false,
+        });
+        if (candidateGender) candidate.gender = candidateGender;
+
+        // Resolve the age bracket immediately (may set ageStatus = "senior")
+        await resolveCandidateEligibility(candidate);
+        await candidate.save();
       }
 
       const verificationMode = await SystemSettings.getSetting(
@@ -175,18 +214,26 @@ export const login = async (req, res) => {
           code: "ACCOUNT_BANNED",
         });
       }
+
       if (user.accountStatus === "suspended") {
         return res.status(403).json({
-          msg: `Votre compte est suspendu${user.suspendedUntil ? ` jusqu'au ${user.suspendedUntil.toLocaleDateString("fr-FR")}` : ""}.`,
+          msg: `Votre compte est suspendu${
+            user.suspendedUntil
+              ? ` jusqu'au ${user.suspendedUntil.toLocaleDateString("fr-FR")}`
+              : ""
+          }.`,
           code: "ACCOUNT_SUSPENDED",
           reason: user.suspensionReason,
         });
       }
     }
 
+    let recruiterInfo = null;
+
     if (user.role === "recruteur") {
       if (!user.emailVerified) {
         const token = generateToken(user);
+
         return res.status(403).json({
           msg: "Veuillez confirmer votre email avant de vous connecter.",
           code: "EMAIL_NOT_VERIFIED",
@@ -195,40 +242,18 @@ export const login = async (req, res) => {
         });
       }
 
-      const recruiter = await Recruiter.findOne({ userId: user._id });
-      if (recruiter) {
-        if (recruiter.status === "rejected") {
-          return res.status(403).json({
-            msg: "Votre compte recruteur a été refusé.",
-            code: "RECRUITER_REJECTED",
-            reason: recruiter.rejectionReason,
-          });
-        }
+      const recruiter = await Recruiter.findOne({
+        userId: user._id,
+      }).select("position telephone wilaya companyId");
 
-        if (recruiter.status !== "validated") {
-          const token = generateToken(user);
-          user.derniereConnexion = new Date();
-          await user.save();
-
-          return res.json({
-            msg: "Connexion réussie (accès limité)",
-            token,
-            user: {
-              id: user._id,
-              nom: user.nom,
-              email: user.email,
-              role: user.role,
-              emailVerified: user.emailVerified,
-            },
-            recruiterStatus: recruiter.status,
-            limitedAccess: true,
-            statusMessage: getRecruiterStatusMessage(recruiter.status),
-          });
-        }
-      }
+      recruiterInfo = {
+        profileComplete: !!recruiter?.hasCompleteProfile?.(),
+        hasCompany: !!recruiter?.companyId,
+      };
     }
 
     const token = generateToken(user);
+
     user.derniereConnexion = new Date();
     await user.save();
 
@@ -243,6 +268,8 @@ export const login = async (req, res) => {
         emailVerified: user.emailVerified,
       },
       needsEmailVerification: !user.emailVerified,
+      recruiterInfo,
+      needsOnboarding: recruiterInfo ? !recruiterInfo.profileComplete : false,
     });
   } catch (err) {
     res.status(500).json({ msg: err.message });
@@ -614,6 +641,91 @@ export const deleteMyAccount = async (req, res) => {
       if (!isMatch)
         return res.status(401).json({ msg: "Mot de passe incorrect." });
     }
+    // --- Employment / pending-request guards ---
+    if (user.role === "candidat") {
+      const candidateGuard = await Candidate.findOne({ userId }).select(
+        "_id isWorking",
+      );
+      if (candidateGuard?.isWorking) {
+        return res.status(400).json({
+          msg: "Vous êtes actuellement employé(e). Veuillez régulariser votre situation avant de supprimer votre compte.",
+          code: "IS_WORKING",
+        });
+      }
+      if (candidateGuard) {
+        const activeRequest = await StatusRequest.findOne({
+          candidateId: candidateGuard._id,
+          status: { $in: ["pending", "awaiting_recruiter"] },
+        }).select("_id type");
+        if (activeRequest) {
+          return res.status(400).json({
+            msg: "Une demande de changement de statut est en cours. Annulez-la ou attendez son traitement avant de supprimer votre compte.",
+            code: "ACTIVE_STATUS_REQUEST",
+          });
+        }
+      }
+    }
+    /* Le départ d'un recruteur arrête tout ce qui lui appartient. */
+    if (user.role === "recruteur") {
+      const recruiter = await Recruiter.findOne({ userId });
+
+      if (recruiter) {
+        // 1) Clôturer toute demande d'entreprise encore ouverte
+        const CompanyRequestModel = (
+          await import("../models/CompanyRequest.js")
+        ).default;
+        await CompanyRequestModel.updateMany(
+          {
+            recruiterId: recruiter._id,
+            status: { $in: ["pending", "info_requested"] },
+          },
+          {
+            $set: {
+              status: "cancelled",
+              resolvedAt: new Date(),
+              hasPendingAdminRequest: false,
+              decisionReason: "Compte recruteur supprimé",
+            },
+          },
+        );
+
+        // 2) Supprimer un brouillon d'entreprise jamais activé + son dossier ANEM
+        const CompanyModel = (await import("../models/Company.js")).default;
+        const AnemRegistrationModel = (
+          await import("../models/AnemRegistration.js")
+        ).default;
+        const drafts = await CompanyModel.find({
+          createdByRecruiterId: recruiter._id,
+          status: { $in: ["draft", "pending", "rejected"] },
+        }).select("_id");
+        if (drafts.length > 0) {
+          const draftIds = drafts.map((d) => d._id);
+          await AnemRegistrationModel.deleteMany({
+            companyId: { $in: draftIds },
+          });
+          await CompanyModel.deleteMany({ _id: { $in: draftIds } });
+        }
+
+        // 3) Détacher de l'entreprise active (arrête offres, candidatures, entretiens…)
+        if (recruiter.companyId) {
+          const { detachRecruiter } =
+            await import("../services/companyLifecycle.js");
+          await detachRecruiter(recruiter, {
+            reason: "account_deleted",
+            performedBy: userId,
+            notifyTeam: true,
+            notifyRecruiter: false,
+          });
+        }
+
+        // 4) Rafraîchir les badges admin
+        try {
+          const { emitAdminBadgeRefresh } =
+            await import("../services/companySocketEvents.js");
+          emitAdminBadgeRefresh();
+        } catch (_) {}
+      }
+    }
 
     if (user.role === "admin") {
       return res.status(403).json({
@@ -757,6 +869,9 @@ export const deleteMyAccount = async (req, res) => {
             }
 
             await Candidate.deleteOne({ _id: candidate._id }).session(session);
+            await StatusRequest.deleteMany({
+              candidateId: candidate._id,
+            }).session(session);
           }
 
           const CandidateAnemRegistration = (
@@ -772,82 +887,10 @@ export const deleteMyAccount = async (req, res) => {
             session,
           );
         } else if (user.role === "recruteur") {
-          /* ══════════ RECRUTEUR ══════════ */
-          const recruiter = await Recruiter.findOne({ userId }).session(
-            session,
-          );
-
-          if (recruiter) {
-            const myOfferIds = await Offer.find({
-              recruteurId: recruiter._id,
-            })
-              .distinct("_id")
-              .session(session);
-
-            // Blocage si candidatures actives en cours de traitement.
-            const activeOfferApps = await Application.countDocuments({
-              offerId: { $in: myOfferIds },
-              recruiterStatus: {
-                $nin: [
-                  "refusee",
-                  "retiree_par_candidat",
-                  "annulee_par_candidat",
-                  "embauche",
-                  "offer_declined",
-                ],
-              },
-            }).session(session);
-
-            if (activeOfferApps > 0) {
-              throw new Error(
-                "Vous avez des candidatures actives en cours. Veuillez d'abord les traiter avant de supprimer votre compte.",
-              );
-            }
-
-            // Les offres ne sont PAS supprimées : elles deviennent inactives
-            // et invisibles, mais conservent leur historique pour les anciennes
-            // candidatures.
-            await Offer.updateMany(
-              { recruteurId: recruiter._id },
-              {
-                $set: {
-                  actif: false,
-                  isRecruiterDeleted: true,
-                  recruiterDeletedAt: new Date(),
-                },
-              },
-              { session },
-            );
-
-            // Annulation propre des offres ANEM encore dans le pipeline.
-            const AnemOffer = (await import("../models/AnemOffer.js")).default;
-            await AnemOffer.updateMany(
-              {
-                recruiterId: recruiter._id,
-                status: {
-                  $in: ["pending_review", "depositing", "in_cooldown"],
-                },
-              },
-              {
-                $set: {
-                  status: "deleted_by_recruiter",
-                  deletedByRecruiterAt: new Date(),
-                },
-              },
-              { session },
-            );
-
-            await Recruiter.deleteOne({ _id: recruiter._id }).session(session);
-          }
-
-          const AnemRegistration = (
-            await import("../models/AnemRegistration.js")
-          ).default;
-          await AnemRegistration.updateMany(
-            { userId, assignedTo: { $exists: true } },
-            { $unset: { assignedTo: 1, assignedAt: 1, assignedBy: 1 } },
-          ).session(session);
-          await AnemRegistration.deleteMany({ userId }).session(session);
+          /* Le détachement a déjà arrêté offres, candidatures, entretiens
+             et conversations. On ne supprime PAS AnemRegistration : elle
+             appartient désormais à l'entreprise. */
+          await Recruiter.deleteOne({ userId }).session(session);
         }
 
         /* ══════════ COMMUN ══════════ */
@@ -880,6 +923,17 @@ export const getCompanies = async (req, res) => {
       .sort({ name: 1 })
       .lean();
     res.json(companies);
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+/**
+ * Public: age requirements, so the signup form can warn/block before submit.
+ */
+export const getAgeRequirements = async (req, res) => {
+  try {
+    const settings = await getCandidateAgeSettings();
+    res.json(settings);
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }

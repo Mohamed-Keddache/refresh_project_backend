@@ -43,6 +43,7 @@ export const getRecruiterInterviews = async (req, res) => {
 
     const enriched = interviews.map((i) => ({
       ...i,
+      conversationId: i.conversationId || null,
       candidateName:
         i.candidateId?.userId?.nom ||
         i.candidateNameSnapshot ||
@@ -110,7 +111,10 @@ export const getRecruiterInterviewsGrouped = async (req, res) => {
       }
       acc[dateKey].push({
         _id: interview._id,
+        interviewNumber: interview.interviewNumber,
+        conversationId: interview.conversationId || null,
         type: interview.type,
+
         scheduledAt: interview.scheduledAt,
         duration: interview.duration,
         status: interview.status,
@@ -174,7 +178,11 @@ export const getCandidateInterviews = async (req, res) => {
 
     const enriched = interviews.map((i) => ({
       _id: i._id,
+      interviewNumber: i.interviewNumber,
+      conversationId: i.conversationId || null,
+      applicationId: i.applicationId || null,
       type: i.type,
+
       scheduledAt: i.scheduledAt,
       duration: i.duration,
       location: i.location,

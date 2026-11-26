@@ -1,16 +1,18 @@
-// === models/AnemRegistration.js ===
+// models/AnemRegistration.js
 import mongoose from "mongoose";
 
 const anemRegistrationSchema = new mongoose.Schema(
   {
-    recruiterId: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "Recruiter",
-      required: true,
-    },
+    /** L'entreprise est désormais le porteur de l'inscription. */
     companyId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Company",
+      required: true,
+    },
+    /** Recruteur qui a rempli et soumis le dossier. */
+    recruiterId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Recruiter",
       required: true,
     },
     userId: {
@@ -18,24 +20,25 @@ const anemRegistrationSchema = new mongoose.Schema(
       ref: "User",
       required: true,
     },
+    /** Demande de création rattachée (validation de légitimité). */
+    companyRequestId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "CompanyRequest",
+    },
 
-    // Registration type
     registrationType: {
       type: String,
       enum: ["self_declared", "site_registration"],
       required: true,
     },
 
-    // For self-declared (recruiter claims to already have ANEM ID)
+    /* ---------- Méthode B : identifiant déclaré ---------- */
     declaredAnemId: { type: String },
     declaredAt: { type: Date },
 
-    // For site registration - Step 1: Informations générales
+    /* ---------- Étape 1 : informations générales ---------- */
     step1: {
-      typeAffiliation: {
-        type: String,
-        enum: ["CNAS", "CASNOS"],
-      },
+      typeAffiliation: { type: String, enum: ["CNAS", "CASNOS"] },
       numeroCnas: { type: String },
       rib: { type: String },
       raisonSociale: { type: String },
@@ -47,7 +50,7 @@ const anemRegistrationSchema = new mongoose.Schema(
       nif: { type: String },
     },
 
-    // Step 2: Informations de l'employeur
+    /* ---------- Étape 2 : informations employeur ---------- */
     step2: {
       secteurActivite: { type: String },
       brancheActivite: { type: String },
@@ -63,7 +66,7 @@ const anemRegistrationSchema = new mongoose.Schema(
       codePostal: { type: String },
     },
 
-    // Step 3: Informations CNAS
+    /* ---------- Étape 3 : statistiques emploi ---------- */
     step3: {
       effectifDeclare: { type: Number },
       dontInseresCta: { type: Number },
@@ -71,34 +74,26 @@ const anemRegistrationSchema = new mongoose.Schema(
       autresIndications: { type: String },
     },
 
-    // Step 4: Compte en ligne
+    /* ---------- Étape 4 : compte en ligne ---------- */
     step4: {
       email: { type: String },
-      // Password is NOT stored - only used for ANEM registration
       consentementRgpd: { type: Boolean, default: false },
       consentementAt: { type: Date },
     },
 
-    // Current step progress (1-4)
-    currentStep: {
-      type: Number,
-      default: 1,
-      min: 1,
-      max: 4,
-    },
+    currentStep: { type: Number, default: 1, min: 1, max: 4 },
 
-    // Form completion status
     formCompleted: { type: Boolean, default: false },
     formCompletedAt: { type: Date },
     formSubmittedAt: { type: Date },
 
-    // Status tracking
     status: {
       type: String,
       enum: [
         "draft",
         "pending",
         "pending_verification",
+        "pending_correction",
         "in_progress",
         "registered",
         "failed",
@@ -107,21 +102,26 @@ const anemRegistrationSchema = new mongoose.Schema(
       default: "draft",
     },
 
-    // Verified ANEM ID (assigned after successful registration)
     verifiedAnemId: { type: String },
     verifiedAt: { type: Date },
     verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    bulletinUrl: { type: String },
 
-    // Failure/rejection reason
     failureReason: { type: String },
     rejectionReason: { type: String },
 
-    // Admin assignment
+    correctionRequest: {
+      fields: [{ type: String }],
+      message: { type: String },
+      requestedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+      requestedAt: { type: Date },
+      resolvedAt: { type: Date },
+    },
+
     assignedTo: { type: mongoose.Schema.Types.ObjectId, ref: "Admin" },
     assignedAt: { type: Date },
     assignedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
 
-    // PDF download tracking (not storing PDF, just tracking downloads)
     pdfDownloads: [
       {
         downloadedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
@@ -130,7 +130,6 @@ const anemRegistrationSchema = new mongoose.Schema(
       },
     ],
 
-    // Admin notes (visible to recruiter as latest status updates)
     adminNotes: [
       {
         content: { type: String, required: true },
@@ -140,11 +139,10 @@ const anemRegistrationSchema = new mongoose.Schema(
           required: true,
         },
         createdAt: { type: Date, default: Date.now },
-        isPublic: { type: Boolean, default: false }, // If true, visible to recruiter
+        isPublic: { type: Boolean, default: false },
       },
     ],
 
-    // Audit log for admin tracking
     auditLog: [
       {
         action: {
@@ -159,6 +157,8 @@ const anemRegistrationSchema = new mongoose.Schema(
             "note_added",
             "anem_id_submitted",
             "anem_id_updated",
+            "correction_requested",
+            "correction_resolved",
           ],
           required: true,
         },
@@ -171,7 +171,6 @@ const anemRegistrationSchema = new mongoose.Schema(
       },
     ],
 
-    // History of declared ANEM IDs (for re-submissions after rejection)
     anemIdHistory: [
       {
         anemId: { type: String, required: true },
@@ -191,23 +190,23 @@ const anemRegistrationSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
-// Indexes
-anemRegistrationSchema.index({ recruiterId: 1 }, { unique: true });
+/* ============================================================
+   INDEXES  — l'unicité porte sur l'entreprise, plus le recruteur
+   ============================================================ */
+anemRegistrationSchema.index({ companyId: 1 }, { unique: true });
+anemRegistrationSchema.index({ recruiterId: 1 });
 anemRegistrationSchema.index({ userId: 1 });
-anemRegistrationSchema.index({ companyId: 1 });
-anemRegistrationSchema.index({ status: 1 });
 anemRegistrationSchema.index({ status: 1, createdAt: -1 });
 anemRegistrationSchema.index({ assignedTo: 1, status: 1 });
 anemRegistrationSchema.index({ "step2.wilaya": 1 });
 anemRegistrationSchema.index({ registrationType: 1, status: 1 });
+anemRegistrationSchema.index({ companyRequestId: 1 });
 
-// Methods
+/* ============================================================
+   MÉTHODES
+   ============================================================ */
 anemRegistrationSchema.methods.isRegistered = function () {
-  return this.status === "registered" && this.verifiedAnemId;
-};
-
-anemRegistrationSchema.methods.canCreateAnemOffer = function () {
-  return this.status === "registered" && this.verifiedAnemId;
+  return this.status === "registered" && !!this.verifiedAnemId;
 };
 
 anemRegistrationSchema.methods.addAuditEntry = function (
@@ -229,51 +228,92 @@ anemRegistrationSchema.methods.addAuditEntry = function (
 
 anemRegistrationSchema.methods.getPublicNotes = function () {
   return this.adminNotes
-    .filter((note) => note.isPublic)
+    .filter((n) => n.isPublic)
     .sort((a, b) => b.createdAt - a.createdAt);
 };
 
 anemRegistrationSchema.methods.getLatestPublicNote = function () {
-  const publicNotes = this.getPublicNotes();
-  return publicNotes.length > 0 ? publicNotes[0] : null;
+  const notes = this.getPublicNotes();
+  return notes.length > 0 ? notes[0] : null;
 };
 
-// Virtual for getting effective ANEM ID
+/** Validation du formulaire complet (retourne la liste des champs manquants). */
+anemRegistrationSchema.methods.validateForm = function () {
+  const missing = [];
+
+  const req1 = [
+    "numeroCnas",
+    "raisonSociale",
+    "denominationCommerciale",
+    "nif",
+  ];
+  req1.forEach((f) => {
+    const v = this.step1?.[f];
+    if (v === undefined || v === null || v.toString().trim() === "")
+      missing.push(`step1.${f}`);
+  });
+
+  const req2 = [
+    "secteurActivite",
+    "brancheActivite",
+    "secteurJuridique",
+    "statutJuridique",
+    "adresse",
+    "wilaya",
+    "commune",
+  ];
+  req2.forEach((f) => {
+    const v = this.step2?.[f];
+    if (v === undefined || v === null || v.toString().trim() === "")
+      missing.push(`step2.${f}`);
+  });
+
+  ["effectifDeclare", "dontInseresCta", "nombreInseresDaip"].forEach((f) => {
+    const v = this.step3?.[f];
+    if (v === undefined || v === null) missing.push(`step3.${f}`);
+  });
+
+  if (!this.step4?.email || this.step4.email.trim() === "")
+    missing.push("step4.email");
+  if (!this.step4?.consentementRgpd) missing.push("step4.consentementRgpd");
+
+  return missing;
+};
+
 anemRegistrationSchema.virtual("effectiveAnemId").get(function () {
   return this.verifiedAnemId || null;
 });
 
-// Generate JSON data for PDF conversion (frontend will convert to PDF)
+/** Données à imprimer / exporter pour le dépôt physique. */
 anemRegistrationSchema.methods.generatePdfData = async function () {
   await this.populate([
-    { path: "recruiterId", select: "position telephone" },
+    { path: "companyId", select: "name website location industry size" },
+    { path: "recruiterId", select: "position telephone wilaya" },
     { path: "userId", select: "nom email" },
-    { path: "companyId", select: "name website location" },
   ]);
 
   return {
-    // Header
-    documentTitle: "Demande d'inscription ANEM",
+    documentTitle: "Demande d'inscription ANEM — Entreprise",
     generatedAt: new Date().toISOString(),
     registrationId: this._id.toString(),
     submittedAt: this.formSubmittedAt || this.formCompletedAt,
 
-    // Recruiter Info
-    recruiter: {
+    entreprise: {
+      name: this.companyId?.name,
+      website: this.companyId?.website,
+      location: this.companyId?.location,
+      industry: this.companyId?.industry,
+      size: this.companyId?.size,
+    },
+
+    contactRecruteur: {
       nom: this.userId?.nom,
       email: this.userId?.email,
       telephone: this.recruiterId?.telephone,
       position: this.recruiterId?.position,
+      wilaya: this.recruiterId?.wilaya,
     },
 
-    // Company Info
-    company: {
-      name: this.companyId?.name,
-      website: this.companyId?.website,
-      location: this.companyId?.location,
-    },
-
-    // Step 1: Informations générales
     informationsGenerales: {
       typeAffiliation: this.step1?.typeAffiliation,
       numeroCnas: this.step1?.numeroCnas,
@@ -287,7 +327,6 @@ anemRegistrationSchema.methods.generatePdfData = async function () {
       nif: this.step1?.nif,
     },
 
-    // Step 2: Informations de l'employeur
     informationsEmployeur: {
       secteurActivite: this.step2?.secteurActivite,
       brancheActivite: this.step2?.brancheActivite,
@@ -303,7 +342,6 @@ anemRegistrationSchema.methods.generatePdfData = async function () {
       codePostal: this.step2?.codePostal,
     },
 
-    // Step 3: Informations CNAS
     informationsCnas: {
       effectifDeclare: this.step3?.effectifDeclare,
       dontInseresCta: this.step3?.dontInseresCta,
@@ -311,7 +349,6 @@ anemRegistrationSchema.methods.generatePdfData = async function () {
       autresIndications: this.step3?.autresIndications,
     },
 
-    // Step 4: Compte en ligne
     compteEnLigne: {
       email: this.step4?.email,
       consentementRgpd: this.step4?.consentementRgpd
@@ -320,7 +357,6 @@ anemRegistrationSchema.methods.generatePdfData = async function () {
       consentementAt: this.step4?.consentementAt,
     },
 
-    // Legal text reference
     legalReference:
       "Loi 18-07 relative à la protection des données personnelles",
   };

@@ -16,9 +16,22 @@ const notificationSchema = new mongoose.Schema(
     meta: {
       category: {
         type: String,
-        enum: ["message", "interview", "application", "hire", "generic"],
+        enum: [
+          "message",
+          "interview",
+          "application",
+          "offer",
+          "hire",
+          "status_request",
+          "anem",
+          "employment",
+          "company", // <-- ajouté
+          "company_request", // <-- ajouté
+          "generic",
+        ],
         default: "generic",
       },
+
       conversationId: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "Conversation",
@@ -29,6 +42,11 @@ const notificationSchema = new mongoose.Schema(
         ref: "Application",
       },
       interviewScheduled: { type: Boolean, default: false },
+      companyId: { type: mongoose.Schema.Types.ObjectId, ref: "Company" },
+      companyRequestId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "CompanyRequest",
+      },
     },
 
     lu: { type: Boolean, default: false },

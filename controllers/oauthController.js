@@ -11,7 +11,7 @@ const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 // ─── Build user response (shared helper) ──────────────────────────────
 const buildUserResponse = async (user, isNew = false) => {
-  const token = generateToken(user); // 🆕 inclut tokenVersion
+  const token = generateToken(user);
   const response = {
     token,
     user: {
@@ -20,18 +20,30 @@ const buildUserResponse = async (user, isNew = false) => {
       email: user.email,
       role: user.role,
       emailVerified: user.emailVerified,
-      hasPassword: !!user.hasPassword, // 🆕 utile pour le frontend
+      hasPassword: !!user.hasPassword,
     },
     isNewUser: isNew,
   };
 
   if (user.role === "recruteur") {
     const recruiter = await Recruiter.findOne({ userId: user._id });
-    if (recruiter) {
-      response.recruiterStatus = recruiter.status;
-      response.limitedAccess = recruiter.status !== "validated";
-      response.needsOnboarding = recruiter.status === "incomplete";
-    }
+    const profileComplete = !!recruiter?.hasCompleteProfile?.();
+    response.recruiterInfo = {
+      profileComplete,
+      hasCompany: !!recruiter?.companyId,
+    };
+    response.needsOnboarding = !profileComplete;
+  }
+
+  if (user.role === "candidat") {
+    const candidate = await Candidate.findOne({ userId: user._id }).select(
+      "dateOfBirth gender",
+    );
+    response.needsFinalization = !(
+      candidate &&
+      candidate.dateOfBirth &&
+      candidate.gender
+    );
   }
 
   return response;
@@ -128,14 +140,12 @@ export const googleTokenLogin = async (req, res) => {
     if (role === "candidat") {
       await Candidate.create({ userId: user._id, profilePicture });
     } else if (role === "recruteur") {
-      await Recruiter.create({ userId: user._id, status: "incomplete" });
+      await Recruiter.create({ userId: user._id });
     }
 
     const response = await buildUserResponse(user, true);
     response.msg = "Compte créé avec succès via Google ! 🎉";
-    if (role === "recruteur") {
-      response.needsOnboarding = true;
-    }
+
     res.json(response);
   } catch (err) {
     console.error("googleTokenLogin error:", err);
@@ -289,16 +299,14 @@ export const facebookTokenLogin = async (req, res) => {
           userId: user._id,
           ...(profilePicture && { profilePicture }),
         });
+      } else if (selectedRole === "recruteur") {
+        await Recruiter.create({ userId: user._id });
       }
     }
 
     const response = await buildUserResponse(user, isNew);
     if (isNew) {
       response.msg = "Compte créé avec succès via Facebook ! 🎉";
-      response.needsProfileCompletion = true;
-      if (user.role === "recruteur") {
-        response.needsCompanySelection = true;
-      }
     } else {
       response.msg = "Connexion réussie via Facebook ✅";
     }
@@ -307,77 +315,6 @@ export const facebookTokenLogin = async (req, res) => {
   } catch (err) {
     console.error("Facebook token login error:", err);
     res.status(500).json({ msg: "Erreur lors de la connexion avec Facebook." });
-  }
-};
-
-// ═══════════════════════════════════════════════════════════════════════
-// Complete recruiter OAuth registration (select/create company)
-// ═══════════════════════════════════════════════════════════════════════
-export const completeOAuthRecruiterSetup = async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { companyId, nouveauNomEntreprise, nouveauSiteWeb, position } =
-      req.body;
-
-    const user = await User.findById(userId);
-    if (!user) return res.status(404).json({ msg: "Utilisateur introuvable." });
-    if (user.role !== "recruteur") {
-      return res
-        .status(400)
-        .json({ msg: "Cette action est réservée aux recruteurs." });
-    }
-
-    const existingRecruiter = await Recruiter.findOne({ userId });
-    if (existingRecruiter) {
-      return res.status(400).json({ msg: "Profil recruteur déjà configuré." });
-    }
-
-    const Company = (await import("../models/Company.js")).default;
-
-    let finalCompanyId;
-    if (companyId) {
-      const comp = await Company.findById(companyId);
-      if (!comp)
-        return res.status(400).json({ msg: "Entreprise introuvable." });
-      finalCompanyId = comp._id;
-    } else if (nouveauNomEntreprise) {
-      const newComp = await Company.create({
-        name: nouveauNomEntreprise,
-        website: nouveauSiteWeb || "",
-        status: "pending",
-      });
-      finalCompanyId = newComp._id;
-    } else {
-      return res.status(400).json({
-        msg: "Vous devez sélectionner ou créer une entreprise.",
-      });
-    }
-
-    await Recruiter.create({
-      userId: user._id,
-      companyId: finalCompanyId,
-      position: position || "Recruteur",
-      status: "pending_validation",
-      isAdmin: !companyId,
-    });
-
-    const token = generateToken(user); // 🆕
-
-    res.json({
-      msg: "Profil recruteur configuré avec succès ! En attente de validation.",
-      token,
-      user: {
-        id: user._id,
-        nom: user.nom,
-        email: user.email,
-        role: user.role,
-        emailVerified: user.emailVerified,
-      },
-      recruiterStatus: "pending_validation",
-    });
-  } catch (err) {
-    console.error("Complete recruiter setup error:", err);
-    res.status(500).json({ msg: err.message });
   }
 };
 
@@ -446,7 +383,6 @@ export default {
   googleTokenLogin,
   facebookTokenLogin,
   oauthCallbackHandler,
-  completeOAuthRecruiterSetup,
   getLinkedProviders,
   unlinkProvider,
 };

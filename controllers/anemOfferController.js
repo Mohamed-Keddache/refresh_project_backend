@@ -11,29 +11,35 @@ import {
   emitAnemOfferAdminUpdate,
 } from "../services/anemSocketEvents.js";
 
-// Helper: build a lightweight pipeline payload for socket emissions
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
 const buildAnemOfferPayload = (anemOffer, offer = null) => ({
   _id: anemOffer._id,
   offerId: anemOffer.offerId,
   anemId: anemOffer.anemId,
   status: anemOffer.status,
   pdfDownloaded: anemOffer.pdfDownloaded,
+  contentReviewedAt: anemOffer.contentReviewedAt,
+  changesRequestedMessage: anemOffer.changesRequestedMessage,
+  contentRejectionReason: anemOffer.contentRejectionReason,
   cooldownStartedAt: anemOffer.cooldownStartedAt,
   cooldownEndsAt: anemOffer.cooldownEndsAt,
   cooldownDays: anemOffer.cooldownDays,
   cooldownMs: anemOffer.cooldownMs,
   failureReason: anemOffer.failureReason,
-  failureOption: anemOffer.failureOption,
+  canCorrectAfterFailure: anemOffer.canCorrectAfterFailure,
   failedAt: anemOffer.failedAt,
   publishedAt: anemOffer.publishedAt,
   recruiterAction: anemOffer.recruiterAction,
   offerTitle: offer?.titre,
   offerActif: offer?.actif,
   offerValidationStatus: offer?.validationStatus,
+  offerIsDead: offer?.isDead,
   updatedAt: new Date(),
 });
 
-// Helper: resolve default cooldown (ms + days) from settings
 const resolveDefaultCooldown = async () => {
   const defaultMs = await SystemSettings.getSetting(
     "anem_offer_cooldown_ms",
@@ -41,10 +47,7 @@ const resolveDefaultCooldown = async () => {
   );
   if (defaultMs !== null && defaultMs !== undefined) {
     const ms = Number(defaultMs);
-    return {
-      ms,
-      days: Math.max(0, Math.round(ms / (24 * 60 * 60 * 1000))),
-    };
+    return { ms, days: Math.max(0, Math.round(ms / (24 * 60 * 60 * 1000))) };
   }
   const defaultDays = await SystemSettings.getSetting(
     "anem_offer_cooldown_days",
@@ -56,6 +59,97 @@ const resolveDefaultCooldown = async () => {
   };
 };
 
+/**
+ * Single source of truth: derive Offer.validationStatus / actif / isDead
+ * from the AnemOffer pipeline status.
+ */
+const syncOfferFromAnem = async (anemOffer, { message } = {}) => {
+  const offer = await Offer.findById(anemOffer.offerId);
+  if (!offer) return null;
+
+  switch (anemOffer.status) {
+    case "pending_review":
+    case "content_approved":
+    case "depositing":
+    case "in_cooldown":
+      offer.validationStatus = "pending_review";
+      offer.actif = false;
+      offer.isDead = false;
+      offer.changesRequestedMessage = undefined;
+      break;
+
+    case "changes_requested":
+      offer.validationStatus = "changes_requested";
+      offer.actif = false;
+      offer.isDead = false;
+      offer.changesRequestedMessage =
+        message || anemOffer.changesRequestedMessage;
+      break;
+
+    case "content_rejected":
+      offer.validationStatus = "rejected";
+      offer.actif = false;
+      offer.isDead = true;
+      offer.deadReason = anemOffer.contentRejectionReason || "Contenu refusé";
+      offer.rejectionReason = anemOffer.contentRejectionReason;
+      break;
+
+    case "failed":
+      offer.actif = false;
+      if (anemOffer.canCorrectAfterFailure) {
+        offer.validationStatus = "changes_requested";
+        offer.isDead = false;
+        offer.changesRequestedMessage =
+          message || anemOffer.changesRequestedMessage;
+      } else {
+        offer.validationStatus = "rejected";
+        offer.isDead = true;
+        offer.deadReason = anemOffer.failureReason || "Refusé par l'ANEM";
+        offer.rejectionReason = anemOffer.failureReason;
+      }
+      break;
+
+    case "published":
+      offer.validationStatus = "approved";
+      offer.actif = true;
+      offer.isDead = false;
+      offer.changesRequestedMessage = undefined;
+      if (!offer.datePublication) offer.datePublication = new Date();
+      break;
+
+    case "deleted_by_recruiter":
+      offer.actif = false;
+      offer.isDeletedByRecruiter = true;
+      offer.deletedByRecruiterAt = new Date();
+      break;
+  }
+
+  offer.validationHistory.push({
+    status: offer.validationStatus,
+    message: message || `Pipeline ANEM: ${anemOffer.status}`,
+    date: new Date(),
+  });
+
+  await offer.save();
+  return offer;
+};
+
+const broadcast = async (anemOffer, offer) => {
+  const payload = buildAnemOfferPayload(anemOffer, offer);
+  const recruiter = await Recruiter.findById(anemOffer.recruiterId).select(
+    "userId",
+  );
+  if (recruiter?.userId) {
+    emitAnemOfferUpdate(recruiter.userId.toString(), payload);
+  }
+  emitAnemOfferAdminUpdate(payload);
+  return recruiter;
+};
+
+/* ================================================================== */
+/* RECRUITER SIDE                                                      */
+/* ================================================================== */
+
 export const checkAnemEligibility = async (req, res) => {
   try {
     const recruiter = await Recruiter.findOne({ userId: req.user.id });
@@ -63,13 +157,21 @@ export const checkAnemEligibility = async (req, res) => {
       return res.status(404).json({ msg: "Profil recruteur introuvable" });
     }
 
-    const isAnemRegistered = recruiter.canCreateAnemOffer();
+    const company = recruiter.companyId
+      ? await Company.findById(recruiter.companyId)
+      : null;
 
     res.json({
-      isAnemRegistered,
-      anemId: recruiter.anem.anemId,
-      anemStatus: recruiter.anem.status,
-      canCreateAnemOffer: isAnemRegistered,
+      hasCompany: !!company,
+      companyId: company?._id || null,
+      companyName: company?.name || null,
+      companyStatus: company?.status || null,
+      anemStatus: company?.anem?.status || "not_started",
+      anemId: company?.anem?.anemId || null,
+      isAnemRegistered: !!company?.isAnemRegistered(),
+      canPublishOffers: !!company?.canPostOffers(),
+      profileComplete: recruiter.hasCompleteProfile(),
+      missingProfileFields: recruiter.missingProfileFields(),
     });
   } catch (err) {
     res.status(500).json({ msg: err.message });
@@ -89,42 +191,35 @@ export const getRecruiterAnemOffers = async (req, res) => {
     })
       .populate(
         "offerId",
-        "titre actif validationStatus datePublication wilaya type",
+        "titre actif validationStatus isDead datePublication wilaya type",
       )
       .sort({ createdAt: -1 })
       .lean();
 
-    const enriched = anemOffers.map((ao) => ({
-      _id: ao._id,
-      offerId: ao.offerId?._id,
-      offerTitle: ao.offerId?.titre,
-      offerActif: ao.offerId?.actif,
-      offerValidationStatus: ao.offerId?.validationStatus,
-      anemId: ao.anemId,
-      status: ao.status,
-      pdfDownloaded: ao.pdfDownloaded,
-      cooldownStartedAt: ao.cooldownStartedAt,
-      cooldownEndsAt: ao.cooldownEndsAt,
-      cooldownDays: ao.cooldownDays,
-      cooldownMs: ao.cooldownMs,
-      cooldownRemaining:
-        ao.status === "in_cooldown" && ao.cooldownEndsAt
-          ? Math.max(
-              0,
-              Math.ceil(
-                (new Date(ao.cooldownEndsAt).getTime() - Date.now()) /
-                  (1000 * 60 * 60 * 24),
-              ),
-            )
-          : null,
-      failureOption: ao.failureOption,
-      failureReason: ao.failureReason,
-      failedAt: ao.failedAt,
-      publishedAt: ao.publishedAt,
-      createdAt: ao.createdAt,
-    }));
-
-    res.json(enriched);
+    res.json(
+      anemOffers.map((ao) => ({
+        _id: ao._id,
+        offerId: ao.offerId?._id,
+        offerTitle: ao.offerId?.titre,
+        offerActif: ao.offerId?.actif,
+        offerValidationStatus: ao.offerId?.validationStatus,
+        offerIsDead: ao.offerId?.isDead,
+        anemId: ao.anemId,
+        status: ao.status,
+        pdfDownloaded: ao.pdfDownloaded,
+        changesRequestedMessage: ao.changesRequestedMessage,
+        contentRejectionReason: ao.contentRejectionReason,
+        cooldownStartedAt: ao.cooldownStartedAt,
+        cooldownEndsAt: ao.cooldownEndsAt,
+        cooldownDays: ao.cooldownDays,
+        cooldownMs: ao.cooldownMs,
+        failureReason: ao.failureReason,
+        canCorrectAfterFailure: ao.canCorrectAfterFailure,
+        failedAt: ao.failedAt,
+        publishedAt: ao.publishedAt,
+        createdAt: ao.createdAt,
+      })),
+    );
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
@@ -133,7 +228,6 @@ export const getRecruiterAnemOffers = async (req, res) => {
 export const getOfferAnemStatus = async (req, res) => {
   try {
     const { offerId } = req.params;
-
     const recruiter = await Recruiter.findOne({ userId: req.user.id });
     if (!recruiter) {
       return res.status(404).json({ msg: "Profil recruteur introuvable" });
@@ -143,42 +237,31 @@ export const getOfferAnemStatus = async (req, res) => {
       _id: offerId,
       recruteurId: recruiter._id,
     });
-    if (!offer) {
-      return res.status(404).json({ msg: "Offre introuvable" });
-    }
+    if (!offer) return res.status(404).json({ msg: "Offre introuvable" });
 
-    const anemOffer = await AnemOffer.findOne({ offerId }).lean();
-
-    if (!anemOffer) {
-      return res.json({ hasAnem: false, isAnem: offer.isAnem });
-    }
+    const anemOffer = await AnemOffer.findOne({ offerId });
+    if (!anemOffer) return res.json({ hasAnem: false });
 
     res.json({
       hasAnem: true,
-      isAnem: offer.isAnem,
       anemOffer: {
         _id: anemOffer._id,
         status: anemOffer.status,
         anemId: anemOffer.anemId,
         pdfDownloaded: anemOffer.pdfDownloaded,
+        changesRequestedMessage: anemOffer.changesRequestedMessage,
+        contentRejectionReason: anemOffer.contentRejectionReason,
         cooldownStartedAt: anemOffer.cooldownStartedAt,
         cooldownEndsAt: anemOffer.cooldownEndsAt,
         cooldownDays: anemOffer.cooldownDays,
         cooldownMs: anemOffer.cooldownMs,
-        cooldownRemaining:
-          anemOffer.status === "in_cooldown" && anemOffer.cooldownEndsAt
-            ? Math.max(
-                0,
-                Math.ceil(
-                  (new Date(anemOffer.cooldownEndsAt).getTime() - Date.now()) /
-                    (1000 * 60 * 60 * 24),
-                ),
-              )
-            : null,
-        failureOption: anemOffer.failureOption,
+        cooldownRemaining: anemOffer.getCooldownRemaining(),
         failureReason: anemOffer.failureReason,
+        canCorrectAfterFailure: anemOffer.canCorrectAfterFailure,
         failedAt: anemOffer.failedAt,
         publishedAt: anemOffer.publishedAt,
+        isEditable: anemOffer.isRecruiterEditable(),
+        isDeletable: anemOffer.isRecruiterDeletable(),
         createdAt: anemOffer.createdAt,
       },
     });
@@ -187,10 +270,13 @@ export const getOfferAnemStatus = async (req, res) => {
   }
 };
 
-export const recruiterPublishDirect = async (req, res) => {
+/**
+ * Recruiter corrects an offer after "changes_requested" or a correctable
+ * deposit failure, then resubmits it to admin review.
+ */
+export const recruiterCorrectAndResubmit = async (req, res) => {
   try {
     const { offerId } = req.params;
-
     const recruiter = await Recruiter.findOne({ userId: req.user.id });
     if (!recruiter) {
       return res.status(404).json({ msg: "Profil recruteur introuvable" });
@@ -200,137 +286,50 @@ export const recruiterPublishDirect = async (req, res) => {
       offerId,
       recruiterId: recruiter._id,
     });
-
     if (!anemOffer) {
-      return res.status(404).json({ msg: "Offre ANEM introuvable" });
+      return res.status(404).json({ msg: "Offre introuvable" });
     }
 
-    if (anemOffer.status !== "failed") {
+    if (!anemOffer.isRecruiterEditable()) {
       return res.status(400).json({
-        msg: "Cette action n'est possible que pour les offres en échec ANEM",
+        msg: "Cette offre ne peut pas être corrigée dans son état actuel.",
         currentStatus: anemOffer.status,
       });
     }
 
-    if (anemOffer.failureOption !== "allow_direct_publish") {
-      return res.status(403).json({
-        msg: "L'administration n'a pas autorisé la publication directe. Vous devez soumettre au circuit classique.",
-        failureOption: anemOffer.failureOption,
-      });
-    }
-
-    const offer = await Offer.findById(offerId);
-    if (!offer) {
-      anemOffer.status = "deleted_by_recruiter";
-      await anemOffer.save();
-      return res.status(400).json({
-        msg: "Impossible de publier une offre supprimée",
-      });
-    }
-
-    anemOffer.status = "bypassed";
+    anemOffer.status = "pending_review";
+    anemOffer.correctionCount += 1;
+    anemOffer.recruiterAction = "corrected_resubmitted";
     anemOffer.recruiterActionAt = new Date();
-    anemOffer.recruiterAction = "published_direct";
-    anemOffer.publishedAt = new Date();
-    anemOffer.addAuditEntry("recruiter_published_direct", req.user.id, {}, req);
+    anemOffer.changesRequestedMessage = undefined;
+    anemOffer.failureReason = undefined;
+    anemOffer.canCorrectAfterFailure = false;
+    anemOffer.contentRejectionReason = undefined;
+    anemOffer.pdfDownloaded = false;
+    anemOffer.addAuditEntry("recruiter_corrected", req.user.id, {}, req);
     await anemOffer.save();
 
-    offer.validationStatus = "approved";
-    offer.actif = true;
-    offer.isAnem = false;
-    offer.datePublication = new Date();
-    offer.validationHistory.push({
-      status: "approved",
-      message: "Publication directe après échec ANEM (autorisée par admin)",
-      date: new Date(),
+    const offer = await syncOfferFromAnem(anemOffer, {
+      message: "Offre corrigée et resoumise par le recruteur",
     });
-    await offer.save();
 
-    const payload = buildAnemOfferPayload(anemOffer, offer);
-    emitAnemOfferUpdate(recruiter.userId.toString(), payload);
-    emitAnemOfferAdminUpdate(payload);
+    const admins = await User.find({ role: "admin" }).select("_id");
+    await Promise.all(
+      admins.map((a) =>
+        Notification.create({
+          userId: a._id,
+          message: `Offre corrigée et resoumise : "${offer?.titre}"`,
+          type: "info",
+          meta: { category: "offer" },
+        }),
+      ),
+    );
+
+    await broadcast(anemOffer, offer);
 
     res.json({
-      msg: "Offre publiée avec succès ✅",
-      offer: {
-        _id: offer._id,
-        titre: offer.titre,
-        actif: offer.actif,
-        validationStatus: offer.validationStatus,
-      },
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const recruiterSubmitClassic = async (req, res) => {
-  try {
-    const { offerId } = req.params;
-
-    const recruiter = await Recruiter.findOne({ userId: req.user.id });
-    if (!recruiter) {
-      return res.status(404).json({ msg: "Profil recruteur introuvable" });
-    }
-
-    const anemOffer = await AnemOffer.findOne({
-      offerId,
-      recruiterId: recruiter._id,
-    });
-
-    if (!anemOffer) {
-      return res.status(404).json({ msg: "Offre ANEM introuvable" });
-    }
-
-    if (anemOffer.status !== "failed") {
-      return res.status(400).json({
-        msg: "Cette action n'est possible que pour les offres en échec ANEM",
-        currentStatus: anemOffer.status,
-      });
-    }
-
-    anemOffer.status = "redirected_classic";
-    anemOffer.recruiterActionAt = new Date();
-    anemOffer.recruiterAction = "submitted_classic";
-    anemOffer.addAuditEntry(
-      "recruiter_submitted_classic",
-      req.user.id,
-      {},
-      req,
-    );
-    await anemOffer.save();
-
-    const offer = await Offer.findById(offerId);
-    offer.validationStatus = "pending";
-    offer.isAnem = false;
-    offer.validationHistory.push({
-      status: "pending",
-      message: "Soumis au circuit classique après échec ANEM",
-      date: new Date(),
-    });
-    await offer.save();
-
-    const admins = await User.find({ role: "admin" });
-    const notifPromises = admins.map((admin) =>
-      Notification.create({
-        userId: admin._id,
-        message: `Offre "${offer.titre}" soumise en validation classique après échec ANEM`,
-        type: "info",
-      }),
-    );
-    await Promise.all(notifPromises);
-
-    const payload = buildAnemOfferPayload(anemOffer, offer);
-    emitAnemOfferUpdate(recruiter.userId.toString(), payload);
-    emitAnemOfferAdminUpdate(payload);
-
-    res.json({
-      msg: "Offre soumise au circuit de validation classique ✅",
-      offer: {
-        _id: offer._id,
-        titre: offer.titre,
-        validationStatus: offer.validationStatus,
-      },
+      msg: "Offre resoumise à l'administration ✅",
+      status: anemOffer.status,
     });
   } catch (err) {
     res.status(500).json({ msg: err.message });
@@ -340,7 +339,6 @@ export const recruiterSubmitClassic = async (req, res) => {
 export const recruiterDeleteAnemOffer = async (req, res) => {
   try {
     const { offerId } = req.params;
-
     const recruiter = await Recruiter.findOne({ userId: req.user.id });
     if (!recruiter) {
       return res.status(404).json({ msg: "Profil recruteur introuvable" });
@@ -350,13 +348,11 @@ export const recruiterDeleteAnemOffer = async (req, res) => {
       offerId,
       recruiterId: recruiter._id,
     });
-
     if (!anemOffer) {
-      return res.status(404).json({ msg: "Offre ANEM introuvable" });
+      return res.status(404).json({ msg: "Offre introuvable" });
     }
 
-    const deletableStatuses = ["failed", "pending_review"];
-    if (!deletableStatuses.includes(anemOffer.status)) {
+    if (!anemOffer.isRecruiterDeletable()) {
       return res.status(400).json({
         msg: "Impossible de supprimer cette offre dans son état actuel",
         currentStatus: anemOffer.status,
@@ -365,26 +361,26 @@ export const recruiterDeleteAnemOffer = async (req, res) => {
 
     anemOffer.status = "deleted_by_recruiter";
     anemOffer.deletedByRecruiterAt = new Date();
-    anemOffer.recruiterActionAt = new Date();
     anemOffer.recruiterAction = "deleted";
+    anemOffer.recruiterActionAt = new Date();
     anemOffer.addAuditEntry("recruiter_deleted", req.user.id, {}, req);
     await anemOffer.save();
 
-    const offer = await Offer.findById(offerId);
-    offer.isDeletedByRecruiter = true;
-    offer.deletedByRecruiterAt = new Date();
-    offer.actif = false;
-    await offer.save();
+    const offer = await syncOfferFromAnem(anemOffer, {
+      message: "Offre supprimée par le recruteur",
+    });
 
-    const payload = buildAnemOfferPayload(anemOffer, offer);
-    emitAnemOfferUpdate(recruiter.userId.toString(), payload);
-    emitAnemOfferAdminUpdate(payload);
+    await broadcast(anemOffer, offer);
 
     res.json({ msg: "Offre supprimée avec succès" });
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
 };
+
+/* ================================================================== */
+/* ADMIN SIDE                                                          */
+/* ================================================================== */
 
 export const getAdminAnemOffers = async (req, res) => {
   try {
@@ -407,8 +403,21 @@ export const getAdminAnemOffers = async (req, res) => {
     if (status) {
       if (status === "all") {
         // no filter
+      } else if (status === "content_review") {
+        query.status = "pending_review";
       } else if (status === "active_pipeline") {
-        query.status = { $in: ["pending_review", "depositing", "in_cooldown"] };
+        query.status = {
+          $in: [
+            "pending_review",
+            "content_approved",
+            "depositing",
+            "in_cooldown",
+          ],
+        };
+      } else if (status === "needs_recruiter") {
+        query.status = {
+          $in: ["changes_requested", "failed", "content_rejected"],
+        };
       } else {
         query.status = status;
       }
@@ -416,15 +425,9 @@ export const getAdminAnemOffers = async (req, res) => {
       query.status = { $ne: "deleted_by_recruiter" };
     }
 
-    if (anemId) {
-      query.anemId = { $regex: anemId, $options: "i" };
-    }
-
-    if (pdfDownloaded === "true") {
-      query.pdfDownloaded = true;
-    } else if (pdfDownloaded === "false") {
-      query.pdfDownloaded = false;
-    }
+    if (anemId) query.anemId = { $regex: anemId, $options: "i" };
+    if (pdfDownloaded === "true") query.pdfDownloaded = true;
+    else if (pdfDownloaded === "false") query.pdfDownloaded = false;
 
     if (failedSinceDays && status === "failed") {
       const cutoff = new Date();
@@ -443,27 +446,21 @@ export const getAdminAnemOffers = async (req, res) => {
     }
 
     if (search) {
-      const searchRegex = { $regex: search, $options: "i" };
-      const matchingOffers = await Offer.find({ titre: searchRegex }).select(
-        "_id",
-      );
-      const offerIds = matchingOffers.map((o) => o._id);
-      const matchingCompanies = await Company.find({
-        name: searchRegex,
+      const rx = { $regex: search, $options: "i" };
+      const [offers, companies, users] = await Promise.all([
+        Offer.find({ titre: rx }).select("_id"),
+        Company.find({ name: rx }).select("_id"),
+        User.find({ nom: rx }).select("_id"),
+      ]);
+      const recruiters = await Recruiter.find({
+        userId: { $in: users.map((u) => u._id) },
       }).select("_id");
-      const companyIds = matchingCompanies.map((c) => c._id);
-      const matchingUsers = await User.find({ nom: searchRegex }).select("_id");
-      const userIds = matchingUsers.map((u) => u._id);
-      const matchingRecruiters = await Recruiter.find({
-        userId: { $in: userIds },
-      }).select("_id");
-      const recruiterIds = matchingRecruiters.map((r) => r._id);
 
       query.$or = [
-        { offerId: { $in: offerIds } },
-        { companyId: { $in: companyIds } },
-        { recruiterId: { $in: recruiterIds } },
-        { anemId: searchRegex },
+        { offerId: { $in: offers.map((o) => o._id) } },
+        { companyId: { $in: companies.map((c) => c._id) } },
+        { recruiterId: { $in: recruiters.map((r) => r._id) } },
+        { anemId: rx },
       ];
     }
 
@@ -477,7 +474,7 @@ export const getAdminAnemOffers = async (req, res) => {
         .limit(parseInt(limit))
         .populate(
           "offerId",
-          "titre type wilaya salaryMin salaryMax hiresNeeded",
+          "titre type wilaya salaryMin salaryMax hiresNeeded isDead",
         )
         .populate("companyId", "name logo")
         .populate({
@@ -487,6 +484,7 @@ export const getAdminAnemOffers = async (req, res) => {
         })
         .populate("depositedBy", "nom")
         .populate("failedBy", "nom")
+        .populate("contentReviewedBy", "nom")
         .lean(),
       AnemOffer.countDocuments(query),
       AnemOffer.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]),
@@ -498,6 +496,7 @@ export const getAdminAnemOffers = async (req, res) => {
       offerTitle: ao.offerId?.titre,
       offerType: ao.offerId?.type,
       offerWilaya: ao.offerId?.wilaya,
+      offerIsDead: ao.offerId?.isDead,
       hiresNeeded: ao.offerId?.hiresNeeded,
       anemId: ao.anemId,
       status: ao.status,
@@ -513,6 +512,11 @@ export const getAdminAnemOffers = async (req, res) => {
         nom: ao.recruiterId?.userId?.nom,
         email: ao.recruiterId?.userId?.email,
       },
+      contentReviewedAt: ao.contentReviewedAt,
+      contentReviewedBy: ao.contentReviewedBy?.nom,
+      changesRequestedMessage: ao.changesRequestedMessage,
+      contentRejectionReason: ao.contentRejectionReason,
+      correctionCount: ao.correctionCount,
       depositedAt: ao.depositedAt,
       depositedBy: ao.depositedBy?.nom,
       cooldownStartedAt: ao.cooldownStartedAt,
@@ -532,7 +536,7 @@ export const getAdminAnemOffers = async (req, res) => {
       failedAt: ao.failedAt,
       failedBy: ao.failedBy?.nom,
       failureReason: ao.failureReason,
-      failureOption: ao.failureOption,
+      canCorrectAfterFailure: ao.canCorrectAfterFailure,
       daysSinceFailure:
         ao.status === "failed" && ao.failedAt
           ? Math.floor(
@@ -547,9 +551,7 @@ export const getAdminAnemOffers = async (req, res) => {
     }));
 
     const countsMap = {};
-    statusCounts.forEach((s) => {
-      countsMap[s._id] = s.count;
-    });
+    statusCounts.forEach((s) => (countsMap[s._id] = s.count));
 
     res.json({
       data: enriched,
@@ -566,13 +568,249 @@ export const getAdminAnemOffers = async (req, res) => {
   }
 };
 
-export const getAnemOfferPdfData = async (req, res) => {
+export const getAnemOfferDetails = async (req, res) => {
   try {
     const { anemOfferId } = req.params;
+
+    const anemOffer = await AnemOffer.findById(anemOfferId)
+      .populate({
+        path: "offerId",
+        populate: { path: "companyId", select: "name logo website location" },
+      })
+      .populate({
+        path: "recruiterId",
+        select: "userId position telephone anem status",
+        populate: { path: "userId", select: "nom email" },
+      })
+      .populate("companyId", "name logo website location industry size")
+      .populate("depositedBy", "nom")
+      .populate("failedBy", "nom")
+      .populate("contentReviewedBy", "nom")
+      .populate("changesRequestedBy", "nom")
+      .populate("adminNotes.createdBy", "nom")
+      .populate("auditLog.performedBy", "nom")
+      .populate("pdfDownloads.downloadedBy", "nom");
+
+    if (!anemOffer) {
+      return res.status(404).json({ msg: "Offre ANEM introuvable" });
+    }
+
+    res.json(anemOffer);
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+/* ---------------- STEP 1 : CONTENT REVIEW ---------------- */
+
+export const approveOfferContent = async (req, res) => {
+  try {
+    const { anemOfferId } = req.params;
+    const { comment } = req.body;
 
     const anemOffer = await AnemOffer.findById(anemOfferId);
     if (!anemOffer) {
       return res.status(404).json({ msg: "Offre ANEM introuvable" });
+    }
+
+    if (anemOffer.status !== "pending_review") {
+      return res.status(400).json({
+        msg: "Seules les offres en attente de revue peuvent être approuvées",
+        currentStatus: anemOffer.status,
+      });
+    }
+
+    anemOffer.status = "content_approved";
+    anemOffer.contentReviewedAt = new Date();
+    anemOffer.contentReviewedBy = req.user.id;
+    anemOffer.changesRequestedMessage = undefined;
+    anemOffer.contentRejectionReason = undefined;
+    if (comment) {
+      anemOffer.adminNotes.push({
+        content: comment,
+        createdBy: req.user.id,
+        isPublic: true,
+      });
+    }
+    anemOffer.addAuditEntry("content_approved", req.user.id, {}, req);
+    await anemOffer.save();
+
+    const offer = await syncOfferFromAnem(anemOffer, {
+      message: "Contenu de l'offre approuvé par l'administration",
+    });
+
+    const recruiter = await broadcast(anemOffer, offer);
+    if (recruiter?.userId) {
+      await Notification.create({
+        userId: recruiter.userId,
+        message: `Le contenu de votre offre "${offer?.titre}" a été approuvé. Elle va être déposée à l'ANEM.`,
+        type: "validation",
+        meta: { category: "offer" },
+      });
+    }
+
+    await logAdminAction(
+      req.user.id,
+      "offer_content_approved",
+      { type: "anem_offer", id: anemOffer._id },
+      { offerId: anemOffer.offerId },
+      req,
+    );
+
+    res.json({
+      msg: "Contenu approuvé. Vous pouvez maintenant télécharger le PDF.",
+      status: anemOffer.status,
+    });
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+export const requestOfferChanges = async (req, res) => {
+  try {
+    const { anemOfferId } = req.params;
+    const { message } = req.body;
+
+    if (!message || message.trim().length === 0) {
+      return res
+        .status(400)
+        .json({ msg: "Un message expliquant les modifications est requis." });
+    }
+
+    const anemOffer = await AnemOffer.findById(anemOfferId);
+    if (!anemOffer) {
+      return res.status(404).json({ msg: "Offre ANEM introuvable" });
+    }
+
+    if (!["pending_review", "content_approved"].includes(anemOffer.status)) {
+      return res.status(400).json({
+        msg: "Impossible de demander des modifications dans l'état actuel",
+        currentStatus: anemOffer.status,
+      });
+    }
+
+    anemOffer.status = "changes_requested";
+    anemOffer.changesRequestedMessage = message.trim();
+    anemOffer.changesRequestedAt = new Date();
+    anemOffer.changesRequestedBy = req.user.id;
+    anemOffer.contentReviewedAt = new Date();
+    anemOffer.contentReviewedBy = req.user.id;
+    anemOffer.pdfDownloaded = false;
+    anemOffer.adminNotes.push({
+      content: `Modifications demandées : ${message.trim()}`,
+      createdBy: req.user.id,
+      isPublic: true,
+    });
+    anemOffer.addAuditEntry("changes_requested", req.user.id, { message }, req);
+    await anemOffer.save();
+
+    const offer = await syncOfferFromAnem(anemOffer, {
+      message: message.trim(),
+    });
+
+    const recruiter = await broadcast(anemOffer, offer);
+    if (recruiter?.userId) {
+      await Notification.create({
+        userId: recruiter.userId,
+        message: `Des modifications sont demandées sur votre offre "${offer?.titre}" : ${message.trim().substring(0, 120)}`,
+        type: "alerte",
+        meta: { category: "offer" },
+      });
+    }
+
+    await logAdminAction(
+      req.user.id,
+      "anem_offer_changes_requested",
+      { type: "anem_offer", id: anemOffer._id },
+      { message },
+      req,
+    );
+
+    res.json({
+      msg: "Modifications demandées au recruteur.",
+      status: anemOffer.status,
+    });
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+export const rejectOfferContent = async (req, res) => {
+  try {
+    const { anemOfferId } = req.params;
+    const { reason } = req.body;
+
+    if (!reason || reason.trim().length === 0) {
+      return res.status(400).json({ msg: "Une raison de refus est requise." });
+    }
+
+    const anemOffer = await AnemOffer.findById(anemOfferId);
+    if (!anemOffer) {
+      return res.status(404).json({ msg: "Offre ANEM introuvable" });
+    }
+
+    if (!["pending_review", "content_approved"].includes(anemOffer.status)) {
+      return res.status(400).json({
+        msg: "Impossible de refuser l'offre dans l'état actuel",
+        currentStatus: anemOffer.status,
+      });
+    }
+
+    anemOffer.status = "content_rejected";
+    anemOffer.contentRejectionReason = reason.trim();
+    anemOffer.contentReviewedAt = new Date();
+    anemOffer.contentReviewedBy = req.user.id;
+    anemOffer.adminNotes.push({
+      content: `Offre refusée : ${reason.trim()}`,
+      createdBy: req.user.id,
+      isPublic: true,
+    });
+    anemOffer.addAuditEntry("content_rejected", req.user.id, { reason }, req);
+    await anemOffer.save();
+
+    const offer = await syncOfferFromAnem(anemOffer, {
+      message: reason.trim(),
+    });
+
+    const recruiter = await broadcast(anemOffer, offer);
+    if (recruiter?.userId) {
+      await Notification.create({
+        userId: recruiter.userId,
+        message: `Votre offre "${offer?.titre}" a été refusée. Raison : ${reason.trim()}. Vous pouvez uniquement la supprimer.`,
+        type: "alerte",
+        meta: { category: "offer" },
+      });
+    }
+
+    await logAdminAction(
+      req.user.id,
+      "offer_content_rejected",
+      { type: "anem_offer", id: anemOffer._id },
+      { reason },
+      req,
+    );
+
+    res.json({ msg: "Offre refusée.", status: anemOffer.status });
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+/* ---------------- STEP 2 : PDF + DEPOSIT ---------------- */
+
+export const getAnemOfferPdfData = async (req, res) => {
+  try {
+    const { anemOfferId } = req.params;
+    const anemOffer = await AnemOffer.findById(anemOfferId);
+    if (!anemOffer) {
+      return res.status(404).json({ msg: "Offre ANEM introuvable" });
+    }
+
+    if (!["content_approved", "depositing"].includes(anemOffer.status)) {
+      return res.status(400).json({
+        msg: "Le contenu de l'offre doit d'abord être approuvé.",
+        currentStatus: anemOffer.status,
+      });
     }
 
     anemOffer.pdfDownloaded = true;
@@ -595,7 +833,6 @@ export const getAnemOfferPdfData = async (req, res) => {
     );
 
     emitAnemOfferAdminUpdate(buildAnemOfferPayload(anemOffer));
-
     res.json(pdfData);
   } catch (err) {
     res.status(500).json({ msg: err.message });
@@ -605,21 +842,14 @@ export const getAnemOfferPdfData = async (req, res) => {
 export const bulkGetAnemOfferPdfData = async (req, res) => {
   try {
     const { anemOfferIds } = req.body;
-
-    if (
-      !anemOfferIds ||
-      !Array.isArray(anemOfferIds) ||
-      anemOfferIds.length === 0
-    ) {
+    if (!Array.isArray(anemOfferIds) || anemOfferIds.length === 0) {
       return res.status(400).json({ msg: "IDs des offres ANEM requis" });
     }
-
     if (anemOfferIds.length > 50) {
       return res.status(400).json({ msg: "Maximum 50 offres à la fois" });
     }
 
     const results = [];
-
     for (const id of anemOfferIds) {
       try {
         const anemOffer = await AnemOffer.findById(id);
@@ -627,7 +857,10 @@ export const bulkGetAnemOfferPdfData = async (req, res) => {
           results.push({ id, success: false, error: "Introuvable" });
           continue;
         }
-
+        if (!["content_approved", "depositing"].includes(anemOffer.status)) {
+          results.push({ id, success: false, error: "Contenu non approuvé" });
+          continue;
+        }
         anemOffer.pdfDownloaded = true;
         anemOffer.pdfDownloads.push({
           downloadedBy: req.user.id,
@@ -641,12 +874,14 @@ export const bulkGetAnemOfferPdfData = async (req, res) => {
           req,
         );
         await anemOffer.save();
-
-        const pdfData = await anemOffer.generatePdfData();
-        results.push({ id, success: true, data: pdfData });
+        results.push({
+          id,
+          success: true,
+          data: await anemOffer.generatePdfData(),
+        });
         emitAnemOfferAdminUpdate(buildAnemOfferPayload(anemOffer));
-      } catch (err) {
-        results.push({ id, success: false, error: err.message });
+      } catch (e) {
+        results.push({ id, success: false, error: e.message });
       }
     }
 
@@ -673,12 +908,7 @@ export const bulkGetAnemOfferPdfData = async (req, res) => {
 export const markAsDepositing = async (req, res) => {
   try {
     const { anemOfferIds } = req.body;
-
-    if (
-      !anemOfferIds ||
-      !Array.isArray(anemOfferIds) ||
-      anemOfferIds.length === 0
-    ) {
+    if (!Array.isArray(anemOfferIds) || anemOfferIds.length === 0) {
       return res.status(400).json({ msg: "IDs des offres ANEM requis" });
     }
 
@@ -691,11 +921,10 @@ export const markAsDepositing = async (req, res) => {
           results.failed.push({ id, reason: "Introuvable" });
           continue;
         }
-
-        if (anemOffer.status !== "pending_review") {
+        if (anemOffer.status !== "content_approved") {
           results.failed.push({
             id,
-            reason: `Statut actuel "${anemOffer.status}" ne permet pas cette action`,
+            reason: `Le contenu doit être approuvé (statut: ${anemOffer.status})`,
           });
           continue;
         }
@@ -706,16 +935,22 @@ export const markAsDepositing = async (req, res) => {
         anemOffer.addAuditEntry("marked_depositing", req.user.id, {}, req);
         await anemOffer.save();
 
-        results.success.push(id);
+        const offer = await syncOfferFromAnem(anemOffer, {
+          message: "Dépôt ANEM en cours",
+        });
+        const recruiter = await broadcast(anemOffer, offer);
+        if (recruiter?.userId) {
+          await Notification.create({
+            userId: recruiter.userId,
+            message: `Votre offre "${offer?.titre}" est en cours de dépôt à l'ANEM.`,
+            type: "info",
+            meta: { category: "offer" },
+          });
+        }
 
-        const offer = await Offer.findById(anemOffer.offerId);
-        const payload = buildAnemOfferPayload(anemOffer, offer);
-        const recruiter = await Recruiter.findById(anemOffer.recruiterId);
-        if (recruiter)
-          emitAnemOfferUpdate(recruiter.userId.toString(), payload);
-        emitAnemOfferAdminUpdate(payload);
-      } catch (err) {
-        results.failed.push({ id, reason: err.message });
+        results.success.push(id);
+      } catch (e) {
+        results.failed.push({ id, reason: e.message });
       }
     }
 
@@ -740,17 +975,16 @@ export const markAsDepositing = async (req, res) => {
 
 export const markDownloadedAsDepositing = async (req, res) => {
   try {
-    const downloadedOffers = await AnemOffer.find({
-      status: "pending_review",
+    const downloaded = await AnemOffer.find({
+      status: "content_approved",
       pdfDownloaded: true,
-    });
+    }).select("_id");
 
-    if (downloadedOffers.length === 0) {
+    if (downloaded.length === 0) {
       return res.json({ msg: "Aucune offre téléchargée en attente", count: 0 });
     }
 
-    const ids = downloadedOffers.map((o) => o._id);
-    req.body = { anemOfferIds: ids };
+    req.body = { anemOfferIds: downloaded.map((o) => o._id) };
     return markAsDepositing(req, res);
   } catch (err) {
     res.status(500).json({ msg: err.message });
@@ -766,7 +1000,6 @@ export const markDepositSuccess = async (req, res) => {
     if (!anemOffer) {
       return res.status(404).json({ msg: "Offre ANEM introuvable" });
     }
-
     if (anemOffer.status !== "depositing") {
       return res.status(400).json({
         msg: "Seules les offres en cours de dépôt peuvent recevoir ce statut",
@@ -780,10 +1013,8 @@ export const markDepositSuccess = async (req, res) => {
     } else if (cooldownDays !== undefined && cooldownDays !== null) {
       durationMs = Number(cooldownDays) * 24 * 60 * 60 * 1000;
     } else {
-      const def = await resolveDefaultCooldown();
-      durationMs = def.ms;
+      durationMs = (await resolveDefaultCooldown()).ms;
     }
-
     if (isNaN(durationMs) || durationMs < 0) {
       durationMs = 21 * 24 * 60 * 60 * 1000;
     }
@@ -797,13 +1028,8 @@ export const markDepositSuccess = async (req, res) => {
     anemOffer.cooldownEndsAt = cooldownEnd;
     anemOffer.cooldownDays = days;
     anemOffer.cooldownMs = durationMs;
-    anemOffer.addAuditEntry(
-      "deposit_success",
-      req.user.id,
-      { cooldownMs: durationMs, cooldownDays: days },
-      req,
-    );
-
+    anemOffer.failureReason = undefined;
+    anemOffer.canCorrectAfterFailure = false;
     if (comment) {
       anemOffer.adminNotes.push({
         content: comment,
@@ -811,23 +1037,30 @@ export const markDepositSuccess = async (req, res) => {
         isPublic: true,
       });
     }
-
+    anemOffer.addAuditEntry(
+      "deposit_success",
+      req.user.id,
+      { cooldownMs: durationMs, cooldownDays: days },
+      req,
+    );
     await anemOffer.save();
 
-    // Immediate publish if cooldown is zero/negative
+    await syncOfferFromAnem(anemOffer, { message: "Dépôt ANEM accepté" });
+
     let publishedImmediately = false;
     if (durationMs <= 0 || cooldownEnd <= new Date()) {
       try {
         await publishSingleAnemOffer(anemOffer);
         publishedImmediately = true;
-      } catch (pubErr) {
-        console.error("Immediate publish error:", pubErr);
+      } catch (e) {
+        console.error("Immediate publish error:", e);
       }
     }
 
-    const recruiter = await Recruiter.findById(anemOffer.recruiterId);
-    if (recruiter && !publishedImmediately) {
-      const offer = await Offer.findById(anemOffer.offerId);
+    const freshOffer = await Offer.findById(anemOffer.offerId);
+    const recruiter = await broadcast(anemOffer, freshOffer);
+
+    if (recruiter?.userId && !publishedImmediately) {
       const humanDelay =
         durationMs < 60 * 1000
           ? `${Math.round(durationMs / 1000)} seconde(s)`
@@ -839,8 +1072,9 @@ export const markDepositSuccess = async (req, res) => {
 
       await Notification.create({
         userId: recruiter.userId,
-        message: `Bonne nouvelle ! Votre offre "${offer?.titre}" a été déposée à l'ANEM avec succès. Elle sera publiée automatiquement dans ${humanDelay}.`,
+        message: `Votre offre "${freshOffer?.titre}" a été déposée à l'ANEM avec succès. Publication automatique dans ${humanDelay}.`,
         type: "validation",
+        meta: { category: "offer" },
       });
     }
 
@@ -856,12 +1090,6 @@ export const markDepositSuccess = async (req, res) => {
       req,
     );
 
-    // Emit real-time update (fetch fresh if published immediately)
-    const freshOffer = await Offer.findById(anemOffer.offerId);
-    const payload = buildAnemOfferPayload(anemOffer, freshOffer);
-    if (recruiter) emitAnemOfferUpdate(recruiter.userId.toString(), payload);
-    emitAnemOfferAdminUpdate(payload);
-
     res.json({
       msg: publishedImmediately
         ? "Dépôt réussi. L'offre a été publiée immédiatement."
@@ -876,27 +1104,20 @@ export const markDepositSuccess = async (req, res) => {
   }
 };
 
+/**
+ * Deposit refused by ANEM.
+ * - with `changesMessage` -> recruiter can correct & resubmit
+ * - without -> offer is dead, recruiter can only delete
+ */
 export const markDepositFailed = async (req, res) => {
   try {
     const { anemOfferId } = req.params;
-    const { reason, failureOption, comment } = req.body;
-
-    if (
-      !failureOption ||
-      !["allow_direct_publish", "require_classic_validation"].includes(
-        failureOption,
-      )
-    ) {
-      return res.status(400).json({
-        msg: "Option de traitement requise: 'allow_direct_publish' ou 'require_classic_validation'",
-      });
-    }
+    const { reason, changesMessage, comment } = req.body;
 
     const anemOffer = await AnemOffer.findById(anemOfferId);
     if (!anemOffer) {
       return res.status(404).json({ msg: "Offre ANEM introuvable" });
     }
-
     if (anemOffer.status !== "depositing") {
       return res.status(400).json({
         msg: "Seules les offres en cours de dépôt peuvent recevoir ce statut",
@@ -904,63 +1125,74 @@ export const markDepositFailed = async (req, res) => {
       });
     }
 
+    const allowCorrection = !!(changesMessage && changesMessage.trim());
+
     anemOffer.status = "failed";
     anemOffer.failedAt = new Date();
     anemOffer.failedBy = req.user.id;
-    anemOffer.failureReason = reason || "Refusé par l'ANEM";
-    anemOffer.failureOption = failureOption;
+    anemOffer.failureReason = (reason || "Refusé par l'ANEM").trim();
+    anemOffer.canCorrectAfterFailure = allowCorrection;
+    anemOffer.changesRequestedMessage = allowCorrection
+      ? changesMessage.trim()
+      : undefined;
+    if (allowCorrection) {
+      anemOffer.changesRequestedAt = new Date();
+      anemOffer.changesRequestedBy = req.user.id;
+    }
+    anemOffer.adminNotes.push({
+      content:
+        comment ||
+        `Dépôt ANEM refusé : ${anemOffer.failureReason}` +
+          (allowCorrection ? ` — À corriger : ${changesMessage.trim()}` : ""),
+      createdBy: req.user.id,
+      isPublic: true,
+    });
     anemOffer.addAuditEntry(
       "deposit_failed",
       req.user.id,
-      { reason, failureOption },
+      { reason, allowCorrection },
       req,
     );
-
-    if (comment) {
-      anemOffer.adminNotes.push({
-        content: comment,
-        createdBy: req.user.id,
-        isPublic: true,
-      });
-    }
-
     await anemOffer.save();
 
-    const recruiter = await Recruiter.findById(anemOffer.recruiterId);
-    const offer = await Offer.findById(anemOffer.offerId);
-    if (recruiter) {
-      const optionMsg =
-        failureOption === "allow_direct_publish"
-          ? "Vous pouvez publier votre offre directement ou la supprimer."
-          : "Vous pouvez la soumettre au circuit de validation classique ou la supprimer.";
+    const offer = await syncOfferFromAnem(anemOffer, {
+      message: anemOffer.failureReason,
+    });
 
+    const recruiter = await broadcast(anemOffer, offer);
+    if (recruiter?.userId) {
       await Notification.create({
         userId: recruiter.userId,
-        message: `Votre offre "${offer?.titre}" n'a pas été acceptée par l'ANEM. ${optionMsg}`,
+        message: allowCorrection
+          ? `Votre offre "${offer?.titre}" a été refusée par l'ANEM. Vous pouvez la corriger et la resoumettre : ${changesMessage.trim().substring(0, 120)}`
+          : `Votre offre "${offer?.titre}" a été refusée par l'ANEM. Raison : ${anemOffer.failureReason}. Vous pouvez uniquement la supprimer.`,
         type: "alerte",
+        meta: { category: "offer" },
       });
     }
 
     await logAdminAction(
       req.user.id,
-      "anem_offer_deposit_failed",
+      allowCorrection
+        ? "anem_offer_changes_requested"
+        : "anem_offer_deposit_failed",
       { type: "anem_offer", id: anemOffer._id },
-      { reason, failureOption },
+      { reason, allowCorrection },
       req,
     );
 
-    const payload = buildAnemOfferPayload(anemOffer, offer);
-    if (recruiter) emitAnemOfferUpdate(recruiter.userId.toString(), payload);
-    emitAnemOfferAdminUpdate(payload);
-
     res.json({
-      msg: "Échec du dépôt enregistré. Le recruteur a été notifié.",
-      failureOption,
+      msg: allowCorrection
+        ? "Échec enregistré. Le recruteur peut corriger et resoumettre."
+        : "Échec enregistré. L'offre est définitivement refusée.",
+      canCorrectAfterFailure: allowCorrection,
     });
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
 };
+
+/* ---------------- Notes / deletion / stats ---------------- */
 
 export const addAnemOfferNote = async (req, res) => {
   try {
@@ -985,12 +1217,15 @@ export const addAnemOfferNote = async (req, res) => {
     await anemOffer.save();
 
     if (isPublic) {
-      const recruiter = await Recruiter.findById(anemOffer.recruiterId);
-      if (recruiter) {
+      const recruiter = await Recruiter.findById(anemOffer.recruiterId).select(
+        "userId",
+      );
+      if (recruiter?.userId) {
         await Notification.create({
           userId: recruiter.userId,
-          message: `Mise à jour sur votre offre ANEM: ${note.substring(0, 100)}${note.length > 100 ? "..." : ""}`,
+          message: `Mise à jour sur votre offre : ${note.substring(0, 100)}${note.length > 100 ? "..." : ""}`,
           type: "info",
+          meta: { category: "offer" },
         });
       }
     }
@@ -1004,7 +1239,6 @@ export const addAnemOfferNote = async (req, res) => {
     );
 
     const user = await User.findById(req.user.id).select("nom");
-
     res.json({
       msg: "Note ajoutée",
       note: {
@@ -1014,37 +1248,6 @@ export const addAnemOfferNote = async (req, res) => {
         isPublic,
       },
     });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const getAnemOfferDetails = async (req, res) => {
-  try {
-    const { anemOfferId } = req.params;
-
-    const anemOffer = await AnemOffer.findById(anemOfferId)
-      .populate({
-        path: "offerId",
-        populate: { path: "companyId", select: "name logo website location" },
-      })
-      .populate({
-        path: "recruiterId",
-        select: "userId position telephone anem status",
-        populate: { path: "userId", select: "nom email" },
-      })
-      .populate("companyId", "name logo website location industry size")
-      .populate("depositedBy", "nom")
-      .populate("failedBy", "nom")
-      .populate("adminNotes.createdBy", "nom")
-      .populate("auditLog.performedBy", "nom")
-      .populate("pdfDownloads.downloadedBy", "nom");
-
-    if (!anemOffer) {
-      return res.status(404).json({ msg: "Offre ANEM introuvable" });
-    }
-
-    res.json(anemOffer);
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
@@ -1097,12 +1300,7 @@ export const getDeletedAnemOffers = async (req, res) => {
 export const hardDeleteAnemOffers = async (req, res) => {
   try {
     const { anemOfferIds } = req.body;
-
-    if (
-      !anemOfferIds ||
-      !Array.isArray(anemOfferIds) ||
-      anemOfferIds.length === 0
-    ) {
+    if (!Array.isArray(anemOfferIds) || anemOfferIds.length === 0) {
       return res.status(400).json({ msg: "IDs requis" });
     }
 
@@ -1115,12 +1313,11 @@ export const hardDeleteAnemOffers = async (req, res) => {
           results.failed.push({ id, reason: "Introuvable" });
           continue;
         }
-
         await Offer.findByIdAndDelete(anemOffer.offerId);
         await AnemOffer.findByIdAndDelete(id);
         results.success.push(id);
-      } catch (err) {
-        results.failed.push({ id, reason: err.message });
+      } catch (e) {
+        results.failed.push({ id, reason: e.message });
       }
     }
 
@@ -1178,9 +1375,7 @@ export const getAnemOfferStats = async (req, res) => {
     ]);
 
     const countsMap = {};
-    statusCounts.forEach((s) => {
-      countsMap[s._id] = s.count;
-    });
+    statusCounts.forEach((s) => (countsMap[s._id] = s.count));
 
     const autoCleanupEnabled = await SystemSettings.getSetting(
       "anem_offer_auto_cleanup_enabled",
@@ -1190,26 +1385,21 @@ export const getAnemOfferStats = async (req, res) => {
       "anem_offer_auto_cleanup_days",
       90,
     );
-
-    // Resolve default cooldown to expose to admin UI
     const defaultCooldown = await resolveDefaultCooldown();
 
     res.json({
       overview: {
         pendingReview: countsMap["pending_review"] || 0,
+        contentApproved: countsMap["content_approved"] || 0,
+        changesRequested: countsMap["changes_requested"] || 0,
+        contentRejected: countsMap["content_rejected"] || 0,
         depositing: countsMap["depositing"] || 0,
         inCooldown: countsMap["in_cooldown"] || 0,
         published: countsMap["published"] || 0,
         failed: countsMap["failed"] || 0,
-        bypassed: countsMap["bypassed"] || 0,
-        redirectedClassic: countsMap["redirected_classic"] || 0,
         deletedByRecruiter: countsMap["deleted_by_recruiter"] || 0,
       },
-      alerts: {
-        cooldownExpiringSoon,
-        staleFailures7,
-        staleFailures30,
-      },
+      alerts: { cooldownExpiringSoon, staleFailures7, staleFailures30 },
       settings: {
         autoCleanupEnabled,
         autoCleanupDays,
@@ -1231,11 +1421,10 @@ export const toggleAutoCleanup = async (req, res) => {
       await SystemSettings.setSetting(
         "anem_offer_auto_cleanup_enabled",
         enabled,
-        "Active la suppression automatique des offres ANEM en échec après X jours",
+        "Suppression automatique des offres ANEM en échec après X jours",
         req.user.id,
       );
     }
-
     if (days !== undefined) {
       if (days < 30 || days > 365) {
         return res
@@ -1245,7 +1434,7 @@ export const toggleAutoCleanup = async (req, res) => {
       await SystemSettings.setSetting(
         "anem_offer_auto_cleanup_days",
         days,
-        "Nombre de jours avant suppression automatique des échecs ANEM",
+        "Nombre de jours avant suppression automatique",
         req.user.id,
       );
     }
@@ -1267,20 +1456,11 @@ export const toggleAutoCleanup = async (req, res) => {
   }
 };
 
+/* ================================================================== */
+/* SCHEDULED JOBS                                                      */
+/* ================================================================== */
+
 export const publishSingleAnemOffer = async (anemOffer, byUser = null) => {
-  const offer = await Offer.findById(anemOffer.offerId);
-  if (!offer) return false;
-
-  offer.validationStatus = "approved";
-  offer.actif = true;
-  offer.datePublication = new Date();
-  offer.validationHistory.push({
-    status: "approved",
-    message: "Publication automatique après délai ANEM",
-    date: new Date(),
-  });
-  await offer.save();
-
   anemOffer.status = "published";
   anemOffer.publishedAt = new Date();
   anemOffer.addAuditEntry("auto_published", byUser, {
@@ -1289,12 +1469,20 @@ export const publishSingleAnemOffer = async (anemOffer, byUser = null) => {
   });
   await anemOffer.save();
 
-  const recruiter = await Recruiter.findById(anemOffer.recruiterId);
-  if (recruiter) {
+  const offer = await syncOfferFromAnem(anemOffer, {
+    message: "Publication automatique après délai ANEM",
+  });
+  if (!offer) return false;
+
+  const recruiter = await Recruiter.findById(anemOffer.recruiterId).select(
+    "userId",
+  );
+  if (recruiter?.userId) {
     await Notification.create({
       userId: recruiter.userId,
-      message: `Votre offre "${offer.titre}" est maintenant publiée après le délai ANEM ! 🎉`,
+      message: `Votre offre "${offer.titre}" est maintenant publiée ! 🎉`,
       type: "validation",
+      meta: { category: "offer" },
     });
     emitAnemOfferUpdate(
       recruiter.userId.toString(),
@@ -1302,30 +1490,23 @@ export const publishSingleAnemOffer = async (anemOffer, byUser = null) => {
     );
   }
   emitAnemOfferAdminUpdate(buildAnemOfferPayload(anemOffer, offer));
-
   return true;
 };
 
 export const processExpiredCooldowns = async () => {
   try {
-    const expiredOffers = await AnemOffer.getExpiredCooldowns();
-    let publishedCount = 0;
-
-    for (const anemOffer of expiredOffers) {
+    const expired = await AnemOffer.getExpiredCooldowns();
+    let published = 0;
+    for (const anemOffer of expired) {
       try {
-        const ok = await publishSingleAnemOffer(anemOffer);
-        if (ok) publishedCount++;
-      } catch (err) {
-        console.error(
-          `Error auto-publishing ANEM offer ${anemOffer._id}:`,
-          err,
-        );
+        if (await publishSingleAnemOffer(anemOffer)) published++;
+      } catch (e) {
+        console.error(`Auto-publish error ${anemOffer._id}:`, e);
       }
     }
-
-    return publishedCount;
+    return published;
   } catch (err) {
-    console.error("Error processing expired cooldowns:", err);
+    console.error("processExpiredCooldowns error:", err);
     return 0;
   }
 };
@@ -1342,35 +1523,30 @@ export const processAutoCleanup = async () => {
       "anem_offer_auto_cleanup_days",
       90,
     );
-    const staleOffers = await AnemOffer.getStaleFailures(days);
-    let deletedCount = 0;
+    const stale = await AnemOffer.getStaleFailures(days);
+    let deleted = 0;
 
-    for (const anemOffer of staleOffers) {
+    for (const anemOffer of stale) {
       try {
         await Offer.findByIdAndDelete(anemOffer.offerId);
         await AnemOffer.findByIdAndDelete(anemOffer._id);
-        deletedCount++;
-      } catch (err) {
-        console.error(
-          `Error auto-deleting stale ANEM offer ${anemOffer._id}:`,
-          err,
-        );
+        deleted++;
+      } catch (e) {
+        console.error(`Auto-delete error ${anemOffer._id}:`, e);
       }
     }
 
-    if (deletedCount > 0) {
-      console.log(
-        `🧹 ANEM auto-cleanup: ${deletedCount} offre(s) supprimée(s) (>${days} jours en échec)`,
-      );
+    if (deleted > 0) {
+      console.log(`🧹 ANEM auto-cleanup: ${deleted} offre(s) supprimée(s)`);
     }
-
-    return deletedCount;
+    return deleted;
   } catch (err) {
-    console.error("Error processing auto-cleanup:", err);
+    console.error("processAutoCleanup error:", err);
     return 0;
   }
 };
 
+/* Called by recruiterController.createOffer */
 export const createAnemOfferV2 = async (
   offerId,
   recruiterId,
@@ -1386,12 +1562,68 @@ export const createAnemOfferV2 = async (
     anemRegistrationId,
     status: "pending_review",
   });
-
   anemOffer.addAuditEntry("created", null, { anemId });
   await anemOffer.save();
-
-  // Notify admins live of a new ANEM offer in the pipeline
   emitAnemOfferAdminUpdate(buildAnemOfferPayload(anemOffer));
-
   return anemOffer;
+};
+
+/* Exported for admin offer wrappers */
+export { syncOfferFromAnem };
+/**
+ * Publie immédiatement une offre, en ignorant le délai légal restant.
+ * Accessible pour `in_cooldown` (raccourci du cooldown) et `depositing`
+ * (dépôt validé + publication immédiate, cooldown = 0).
+ */
+export const forcePublishAnemOffer = async (req, res) => {
+  try {
+    const { anemOfferId } = req.params;
+    const anemOffer = await AnemOffer.findById(anemOfferId);
+    if (!anemOffer) {
+      return res.status(404).json({ msg: "Offre ANEM introuvable" });
+    }
+
+    if (!["in_cooldown", "depositing"].includes(anemOffer.status)) {
+      return res.status(400).json({
+        msg: "Seules les offres en cooldown ou en cours de dépôt peuvent être publiées immédiatement.",
+        currentStatus: anemOffer.status,
+      });
+    }
+
+    const now = new Date();
+    if (anemOffer.status === "depositing") {
+      anemOffer.cooldownStartedAt = now;
+    }
+    anemOffer.cooldownEndsAt = now;
+    anemOffer.cooldownDays = 0;
+    anemOffer.cooldownMs = 0;
+    anemOffer.failureReason = undefined;
+    anemOffer.canCorrectAfterFailure = false;
+    anemOffer.adminNotes.push({
+      content: "Publication forcée : le délai légal restant a été ignoré.",
+      createdBy: req.user.id,
+      isPublic: false,
+    });
+    await anemOffer.save();
+
+    await publishSingleAnemOffer(anemOffer, req.user.id);
+
+    try {
+      await logAdminAction(
+        req.user.id,
+        "anem_offer_deposit_success",
+        { type: "anem_offer", id: anemOffer._id },
+        { forcedPublish: true },
+        req,
+      );
+    } catch (_) {}
+
+    res.json({
+      msg: "Offre publiée immédiatement ⚡",
+      status: "published",
+      publishedAt: anemOffer.publishedAt,
+    });
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
 };

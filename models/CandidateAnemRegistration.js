@@ -14,23 +14,24 @@ const candidateAnemRegistrationSchema = new mongoose.Schema(
       required: true,
     },
 
-    // Type: self-declared ID or full site registration
     registrationType: {
       type: String,
       enum: ["self_declared", "site_registration"],
       required: true,
     },
 
-    // For self-declared
     declaredAnemId: { type: String },
     declaredAt: { type: Date },
 
-    // Step 1: État civil
+    // Identity documents — required for site_registration, required for self_declared too
+    idCardFront: { type: String },
+    idCardBack: { type: String },
+
+    // Bulletin uploaded by admin on approval (required for site_registration)
+    bulletinUrl: { type: String },
+
     step1: {
-      civilite: {
-        type: String,
-        enum: ["monsieur", "madame"],
-      },
+      civilite: { type: String, enum: ["monsieur", "madame"] },
       nom: { type: String },
       prenom: { type: String },
       estPresume: { type: Boolean, default: false },
@@ -50,7 +51,6 @@ const candidateAnemRegistrationSchema = new mongoose.Schema(
       nombreEnfantsCharge: { type: Number, default: 0 },
     },
 
-    // Step 2: Contact
     step2: {
       mobile: { type: String },
       fax: { type: String },
@@ -58,13 +58,11 @@ const candidateAnemRegistrationSchema = new mongoose.Schema(
       communeResidence: { type: String },
       quartierResidence: { type: String },
       adresse: { type: String },
-      // Arabic info
       nomArabe: { type: String },
       prenomArabe: { type: String },
       adresseArabe: { type: String },
     },
 
-    // Step 3: Autres informations
     step3: {
       typePieceIdentite: {
         type: String,
@@ -107,32 +105,25 @@ const candidateAnemRegistrationSchema = new mongoose.Schema(
       handicape: { type: Boolean, default: false },
     },
 
-    // Step 4: Compte en ligne / Fin
     step4: {
       email: { type: String },
       consentementRgpd: { type: Boolean, default: false },
       consentementAt: { type: Date },
     },
 
-    // Progress tracking
-    currentStep: {
-      type: Number,
-      default: 1,
-      min: 1,
-      max: 4,
-    },
+    currentStep: { type: Number, default: 1, min: 1, max: 4 },
 
     formCompleted: { type: Boolean, default: false },
     formCompletedAt: { type: Date },
     formSubmittedAt: { type: Date },
 
-    // Status
     status: {
       type: String,
       enum: [
         "draft",
         "pending",
         "pending_verification",
+        "pending_correction",
         "in_progress",
         "registered",
         "failed",
@@ -141,21 +132,34 @@ const candidateAnemRegistrationSchema = new mongoose.Schema(
       default: "draft",
     },
 
-    // Verified data
     verifiedAnemId: { type: String },
     verifiedAt: { type: Date },
     verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
 
-    // Failure/rejection
     failureReason: { type: String },
     rejectionReason: { type: String },
 
-    // Admin assignment
+    // Age correction performed by admin on rejection
+    ageCorrection: {
+      applied: { type: Boolean, default: false },
+      correctedDateOfBirth: { type: Date },
+      correctedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+      correctedAt: { type: Date },
+    },
+
+    // Field-level correction request
+    correctionRequest: {
+      fields: [{ type: String }],
+      message: { type: String },
+      requestedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+      requestedAt: { type: Date },
+      resolvedAt: { type: Date },
+    },
+
     assignedTo: { type: mongoose.Schema.Types.ObjectId, ref: "Admin" },
     assignedAt: { type: Date },
     assignedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
 
-    // PDF downloads
     pdfDownloads: [
       {
         downloadedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
@@ -164,7 +168,6 @@ const candidateAnemRegistrationSchema = new mongoose.Schema(
       },
     ],
 
-    // Admin notes
     adminNotes: [
       {
         content: { type: String, required: true },
@@ -178,7 +181,6 @@ const candidateAnemRegistrationSchema = new mongoose.Schema(
       },
     ],
 
-    // Audit log
     auditLog: [
       {
         action: {
@@ -205,7 +207,6 @@ const candidateAnemRegistrationSchema = new mongoose.Schema(
       },
     ],
 
-    // ANEM ID history (for resubmissions)
     anemIdHistory: [
       {
         anemId: { type: String, required: true },
@@ -225,7 +226,6 @@ const candidateAnemRegistrationSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
-// Indexes
 candidateAnemRegistrationSchema.index({ candidateId: 1 }, { unique: true });
 candidateAnemRegistrationSchema.index({ userId: 1 });
 candidateAnemRegistrationSchema.index({ status: 1 });
@@ -234,7 +234,6 @@ candidateAnemRegistrationSchema.index({ assignedTo: 1, status: 1 });
 candidateAnemRegistrationSchema.index({ "step2.wilayaResidence": 1 });
 candidateAnemRegistrationSchema.index({ registrationType: 1, status: 1 });
 
-// Methods
 candidateAnemRegistrationSchema.methods.isRegistered = function () {
   return this.status === "registered" && this.verifiedAnemId;
 };
@@ -258,13 +257,13 @@ candidateAnemRegistrationSchema.methods.addAuditEntry = function (
 
 candidateAnemRegistrationSchema.methods.getPublicNotes = function () {
   return this.adminNotes
-    .filter((note) => note.isPublic)
+    .filter((n) => n.isPublic)
     .sort((a, b) => b.createdAt - a.createdAt);
 };
 
 candidateAnemRegistrationSchema.methods.getLatestPublicNote = function () {
-  const publicNotes = this.getPublicNotes();
-  return publicNotes.length > 0 ? publicNotes[0] : null;
+  const notes = this.getPublicNotes();
+  return notes.length > 0 ? notes[0] : null;
 };
 
 candidateAnemRegistrationSchema.virtual("effectiveAnemId").get(function () {
@@ -283,9 +282,11 @@ candidateAnemRegistrationSchema.methods.generatePdfData = async function () {
     registrationId: this._id.toString(),
     submittedAt: this.formSubmittedAt || this.formCompletedAt,
 
-    demandeur: {
-      nom: this.userId?.nom,
-      email: this.userId?.email,
+    demandeur: { nom: this.userId?.nom, email: this.userId?.email },
+
+    identite: {
+      idCardFront: this.idCardFront,
+      idCardBack: this.idCardBack,
     },
 
     etatCivil: {

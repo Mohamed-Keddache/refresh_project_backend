@@ -83,14 +83,91 @@ export const initializeSocket = (httpServer) => {
       });
     });
 
-    socket.on("messages:read", ({ conversationId }) => {
+    socket.on("messages:read", async ({ conversationId }) => {
       if (!conversationId) return;
+
       socket.to(`conversation:${conversationId}`).emit("messages:read", {
         userId,
         userRole,
         conversationId,
         readAt: new Date(),
       });
+
+      try {
+        const Conversation = (await import("../models/Conversation.js"))
+          .default;
+        const conversation = await Conversation.findById(conversationId).select(
+          "candidateId recruiterId unreadByCandidate unreadByRecruiter",
+        );
+        if (!conversation) return;
+
+        let didReset = false;
+
+        if (userRole === "candidat") {
+          const Candidate = (await import("../models/Candidate.js")).default;
+          const candidate = await Candidate.findOne({ userId }).select("_id");
+          if (
+            candidate &&
+            conversation.candidateId?.toString() === candidate._id.toString()
+          ) {
+            if ((conversation.unreadByCandidate || 0) > 0) {
+              await Conversation.updateOne(
+                { _id: conversationId },
+                { $set: { unreadByCandidate: 0 } },
+              );
+              didReset = true;
+            }
+            await Conversation.updateOne(
+              { _id: conversationId },
+              { $set: { "messages.$[elem].readAt": new Date() } },
+              {
+                arrayFilters: [
+                  {
+                    "elem.readAt": { $exists: false },
+                    "elem.senderType": "recruiter",
+                  },
+                ],
+              },
+            );
+          }
+        } else if (userRole === "recruteur") {
+          const Recruiter = (await import("../models/Recruiter.js")).default;
+          const recruiter = await Recruiter.findOne({ userId }).select("_id");
+          if (
+            recruiter &&
+            conversation.recruiterId?.toString() === recruiter._id.toString()
+          ) {
+            if ((conversation.unreadByRecruiter || 0) > 0) {
+              await Conversation.updateOne(
+                { _id: conversationId },
+                { $set: { unreadByRecruiter: 0 } },
+              );
+              didReset = true;
+            }
+            await Conversation.updateOne(
+              { _id: conversationId },
+              { $set: { "messages.$[elem].readAt": new Date() } },
+              {
+                arrayFilters: [
+                  {
+                    "elem.readAt": { $exists: false },
+                    "elem.senderType": "candidate",
+                  },
+                ],
+              },
+            );
+          }
+        }
+
+        if (didReset) {
+          io.to(`user:${userId}`).emit("unread:updated", {
+            conversationId,
+            unread: 0,
+          });
+        }
+      } catch (err) {
+        console.error("messages:read handler failed:", err.message);
+      }
     });
 
     socket.on("disconnect", (reason) => {

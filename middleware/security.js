@@ -11,7 +11,7 @@ const createRateLimiter = (options = {}) => {
     keyGenerator = (req) => req.ip,
   } = options;
 
-  setInterval(() => {
+  const cleanupTimer = setInterval(() => {
     const now = Date.now();
     for (const [key, data] of rateLimitStore.entries()) {
       if (now - data.startTime > windowMs) {
@@ -19,6 +19,7 @@ const createRateLimiter = (options = {}) => {
       }
     }
   }, windowMs);
+  if (typeof cleanupTimer.unref === "function") cleanupTimer.unref();
 
   return (req, res, next) => {
     const key = keyGenerator(req);
@@ -128,6 +129,11 @@ const POLLING_WHITELIST = [
   "/api/candidates/badge-counts",
   "/api/candidates/finalization-status",
   "/api/announcements/active",
+  "/api/recruiters/badge-counts",
+  "/api/admin/company-requests/counts",
+  "/api/admin/status-requests/counts",
+  "/api/anem/company/count",
+  "/api/candidate-anem/admin/new-count",
 ];
 
 export const setupSecurity = (app) => {

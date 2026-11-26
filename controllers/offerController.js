@@ -30,14 +30,9 @@ export const getAllActiveOffers = async (req, res) => {
       experienceLevel,
       minSalary,
       maxSalary,
-      hasAnem,
     } = req.query;
 
-    let query = {
-      actif: true,
-      validationStatus: "approved",
-      isDeletedByRecruiter: { $ne: true },
-    };
+    let query = Offer.publicFilter();
 
     if (wilaya) {
       query.wilaya = { $regex: new RegExp(`^${wilaya}$`, "i") };
@@ -61,12 +56,6 @@ export const getAllActiveOffers = async (req, res) => {
 
     if (maxSalary) {
       query.salaryMin = { $lte: parseInt(maxSalary) };
-    }
-
-    if (hasAnem === "true") {
-      query.isAnem = true;
-    } else if (hasAnem === "false") {
-      query.isAnem = { $ne: true };
     }
 
     if (search) {
@@ -155,11 +144,7 @@ export const getAllActiveOffers = async (req, res) => {
     const enrichedData = data.map((offer) => {
       const isNew =
         new Date() - new Date(offer.datePublication) < 2 * 24 * 60 * 60 * 1000;
-      return {
-        ...offer.toObject(),
-        isNew,
-        hasAnem: offer.isAnem || false,
-      };
+      return { ...offer.toObject(), isNew };
     });
 
     let nextCursor = null;
@@ -196,11 +181,10 @@ export const getAllActiveOffers = async (req, res) => {
 
 export const getOfferDetails = async (req, res) => {
   try {
-    const offer = await Offer.findOne({
-      _id: req.params.id,
-      actif: true,
-      isDeletedByRecruiter: { $ne: true },
-    })
+    const offer = await Offer.findOne(
+      Offer.publicFilter({ _id: req.params.id }),
+    )
+
       .populate("companyId", "name logo website description location size")
       .populate("recruteurId", "position");
 
@@ -209,11 +193,7 @@ export const getOfferDetails = async (req, res) => {
     const isNew =
       new Date() - new Date(offer.datePublication) < 2 * 24 * 60 * 60 * 1000;
 
-    res.json({
-      ...offer.toObject(),
-      isNew,
-      hasAnem: offer.isAnem || false,
-    });
+    res.json({ ...offer.toObject(), isNew });
   } catch (err) {
     console.error(err);
     res.status(500).json({ msg: err.message });
@@ -227,11 +207,7 @@ export const getOfferDetails = async (req, res) => {
 // ══════════════════════════════════════════════════════════════
 export const getOfferFilters = async (req, res) => {
   try {
-    const baseQuery = {
-      actif: true,
-      validationStatus: "approved",
-      isDeletedByRecruiter: { $ne: true },
-    };
+    const baseQuery = Offer.publicFilter();
 
     const [wilayas, domaines, types, experienceLevels] = await Promise.all([
       Offer.distinct("wilaya", {
@@ -288,8 +264,9 @@ export const getCompanyPublicProfile = async (req, res) => {
 
     const company = await Company.findOne({
       _id: companyId,
-      status: "active",
+      status: { $in: ["active", "suspended"] },
     })
+
       .select("name logo website description industry location size")
       .lean();
 
@@ -298,20 +275,12 @@ export const getCompanyPublicProfile = async (req, res) => {
     }
 
     // Compter les offres actives de cette entreprise
-    const activeOfferCount = await Offer.countDocuments({
-      companyId,
-      actif: true,
-      validationStatus: "approved",
-      isDeletedByRecruiter: { $ne: true },
-    });
+    const activeOfferCount = await Offer.countDocuments(
+      Offer.publicFilter({ companyId }),
+    );
 
-    // Récupérer les dernières offres actives
-    const recentOffers = await Offer.find({
-      companyId,
-      actif: true,
-      validationStatus: "approved",
-      isDeletedByRecruiter: { $ne: true },
-    })
+    const recentOffers = await Offer.find(Offer.publicFilter({ companyId }))
+
       .select("titre type wilaya salaryMin salaryMax datePublication")
       .sort({ datePublication: -1 })
       .limit(10)

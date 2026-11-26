@@ -1,3 +1,4 @@
+// controllers/adminController.js
 import User from "../models/User.js";
 import Recruiter from "../models/Recruiter.js";
 import Candidate from "../models/Candidate.js";
@@ -6,275 +7,24 @@ import Admin from "../models/Admin.js";
 import Notification from "../models/Notification.js";
 import Application from "../models/Application.js";
 import Company from "../models/Company.js";
+import CompanyRequest from "../models/CompanyRequest.js";
 import bcrypt from "bcryptjs";
 import SupportTicket from "../models/SupportTicket.js";
 import AdminLog, { logAdminAction } from "../models/AdminLog.js";
 import AnemRegistration from "../models/AnemRegistration.js";
 import CandidateAnemRegistration from "../models/CandidateAnemRegistration.js";
+import AnemOffer from "../models/AnemOffer.js";
+import StatusRequest from "../models/StatusRequest.js";
 
-export const getRecruiters = async (req, res) => {
-  try {
-    const { status, page = 1, limit = 20, search } = req.query;
+import {
+  getFullEligibility,
+  REASON_MESSAGES,
+} from "../utils/candidateEligibility.js";
+import { calculateProfileCompletion } from "../utils/profileCompletion.js";
 
-    let query = {};
-
-    if (status === "pending") {
-      query.status = { $in: ["pending_validation", "pending_revalidation"] };
-    } else if (status === "requests_sent") {
-      query.status = {
-        $in: [
-          "pending_info",
-          "pending_documents",
-          "pending_info_and_documents",
-        ],
-      };
-    } else if (status === "decision_made") {
-      query.status = { $in: ["validated", "rejected"] };
-    } else if (status) {
-      query.status = status;
-    }
-
-    if (search) {
-      const users = await User.find({
-        $or: [
-          { nom: { $regex: search, $options: "i" } },
-          { email: { $regex: search, $options: "i" } },
-        ],
-      }).select("_id");
-
-      const userIds = users.map((u) => u._id);
-
-      const companies = await Company.find({
-        name: { $regex: search, $options: "i" },
-      }).select("_id");
-      const companyIds = companies.map((c) => c._id);
-
-      query.$or = [
-        { userId: { $in: userIds } },
-        { companyId: { $in: companyIds } },
-      ];
-    }
-
-    const skip = (page - 1) * limit;
-
-    const recruiters = await Recruiter.find(query)
-      .populate({
-        path: "userId",
-        select: "nom email createdAt",
-      })
-      .populate("companyId", "name status logo")
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(parseInt(limit));
-
-    const total = await Recruiter.countDocuments(query);
-
-    const enriched = recruiters
-      .filter((r) => r.userId !== null)
-      .map((r) => ({
-        _id: r._id,
-        userId: r.userId._id,
-        nom: r.userId.nom,
-        email: r.userId.email,
-        createdAt: r.userId.createdAt,
-
-        entrepriseId: r.companyId?._id,
-        entreprise: r.companyId?.name || "Inconnue",
-        entrepriseStatus: r.companyId?.status,
-        entrepriseLogo: r.companyId?.logo,
-        entrepriseDetails: r.companyId,
-
-        position: r.position,
-        telephone: r.telephone || "Non renseigné",
-        recruiterStatus: r.status,
-        isAdmin: r.isAdmin,
-        rejectionReason: r.rejectionReason,
-
-        anem: {
-          status: r.anem?.status || "not_started",
-          anemId: r.anem?.anemId,
-          isRegistered: r.anem?.status === "registered",
-        },
-
-        validationRequests: r.validationRequests,
-
-        lastRequestDate:
-          r.validationRequests.length > 0
-            ? r.validationRequests[r.validationRequests.length - 1].createdAt
-            : null,
-      }));
-
-    res.json({
-      data: enriched,
-      meta: {
-        total,
-        page: parseInt(page),
-        limit: parseInt(limit),
-        totalPages: Math.ceil(total / limit),
-      },
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const cancelValidationRequest = async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    const recruiter = await Recruiter.findById(id);
-    if (!recruiter) {
-      return res.status(404).json({ msg: "Recruteur introuvable" });
-    }
-
-    recruiter.status = "pending_validation";
-
-    recruiter.validationRequests = recruiter.validationRequests.filter(
-      (req) => req.status !== "pending",
-    );
-
-    await recruiter.save();
-
-    await logAdminAction(
-      req.user.id,
-      "recruiter_request_canceled",
-      { type: "recruiter", id: recruiter._id },
-      {},
-      req,
-    );
-
-    res.json({ msg: "Demande annulée, recruteur replacé en attente ✅" });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const getCompanyDetailsAdmin = async (req, res) => {
-  try {
-    const { companyId } = req.params;
-    const company = await Company.findById(companyId);
-
-    if (!company)
-      return res.status(404).json({ msg: "Entreprise introuvable" });
-
-    const recruiterCount = await Recruiter.countDocuments({ companyId });
-    const offerCount = await Offer.countDocuments({ companyId });
-
-    res.json({
-      ...company.toObject(),
-      stats: {
-        recruiters: recruiterCount,
-        offers: offerCount,
-      },
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const validateRecruiter = async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    let recruiter = await Recruiter.findById(id).populate("companyId");
-    if (!recruiter) {
-      recruiter = await Recruiter.findOne({ userId: id }).populate("companyId");
-    }
-
-    if (!recruiter) {
-      return res.status(404).json({ msg: "Recruteur introuvable" });
-    }
-
-    const user = await User.findById(recruiter.userId);
-    if (!user) {
-      return res.status(404).json({ msg: "Utilisateur introuvable" });
-    }
-
-    recruiter.status = "validated";
-
-    const existingAdmins = await Recruiter.countDocuments({
-      companyId: recruiter.companyId._id,
-      status: "validated",
-      isAdmin: true,
-    });
-
-    if (existingAdmins === 0 && recruiter.companyId.status === "active") {
-      recruiter.isAdmin = true;
-      recruiter.permissions.editCompany = true;
-      recruiter.permissions.manageTeam = true;
-
-      await Notification.create({
-        userId: user._id,
-        message: `Félicitations ! Vous êtes le premier recruteur validé de "${recruiter.companyId.name}" et devenez automatiquement administrateur de l'entreprise.`,
-        type: "validation",
-      });
-    }
-
-    await recruiter.save();
-
-    await Notification.create({
-      userId: user._id,
-      message:
-        "Félicitations ! Votre compte recruteur a été validé. Vous pouvez maintenant publier des offres.",
-      type: "validation",
-    });
-
-    await logAdminAction(
-      req.user.id,
-      "recruiter_validated",
-      { type: "recruiter", id: recruiter._id },
-      { isFirstAdmin: recruiter.isAdmin },
-      req,
-    );
-
-    res.json({
-      msg: "Recruteur validé avec succès ✅",
-      isCompanyAdmin: recruiter.isAdmin,
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const rejectRecruiter = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { message } = req.body;
-
-    let recruiter = await Recruiter.findById(id);
-    if (!recruiter) {
-      recruiter = await Recruiter.findOne({ userId: id });
-    }
-
-    if (!recruiter) {
-      return res.status(404).json({ msg: "Recruteur introuvable" });
-    }
-
-    recruiter.status = "rejected";
-    recruiter.rejectionReason = message || "Non spécifiée";
-    await recruiter.save();
-
-    await Notification.create({
-      userId: recruiter.userId,
-      message: `Votre compte recruteur a été rejeté. Raison : ${
-        message || "Non spécifiée"
-      }`,
-      type: "alerte",
-    });
-
-    await logAdminAction(
-      req.user.id,
-      "recruiter_rejected",
-      { type: "recruiter", id: recruiter._id },
-      { reason: message },
-      req,
-    );
-
-    res.json({ msg: "Recruteur rejeté ❌" });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
+/* ============================================================
+   ADMINISTRATEURS
+   ============================================================ */
 
 export const getAllAdmins = async (req, res) => {
   try {
@@ -282,28 +32,102 @@ export const getAllAdmins = async (req, res) => {
       .populate("userId", "nom email createdAt")
       .populate("createdBy", "nom")
       .sort({ createdAt: -1 });
-
     res.json(admins);
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
 };
+
+export const createAdmin = async (req, res) => {
+  try {
+    const { nom, email, motDePasse, label, permissions, forceVerify } =
+      req.body;
+
+    if (!nom?.trim() || !email?.trim() || !motDePasse) {
+      return res
+        .status(400)
+        .json({ msg: "Nom, email et mot de passe requis." });
+    }
+    if (motDePasse.length < 8) {
+      return res
+        .status(400)
+        .json({ msg: "Le mot de passe doit contenir au moins 8 caractères." });
+    }
+
+    const normalizedEmail = email.toLowerCase().trim();
+    const exist = await User.findOne({ email: normalizedEmail });
+    if (exist) return res.status(400).json({ msg: "Email déjà utilisé" });
+
+    const validLabels = [
+      "super_admin",
+      "support",
+      "technical",
+      "operational",
+      "recruitment",
+      "moderation",
+      "product",
+    ];
+    const finalLabel = label && validLabels.includes(label) ? label : "support";
+
+    const hash = await bcrypt.hash(motDePasse, 12);
+
+    const user = await User.create({
+      nom: nom.trim(),
+      email: normalizedEmail,
+      motDePasse: hash,
+      role: "admin",
+      hasPassword: true,
+      tokenVersion: 0,
+      emailVerified: forceVerify !== undefined ? !!forceVerify : true,
+      accountStatus: "active",
+    });
+
+    const admin = await Admin.create({
+      userId: user._id,
+      label: finalLabel,
+      status: "active",
+      createdBy: req.user.id,
+      ...(permissions && typeof permissions === "object"
+        ? { permissions }
+        : {}),
+    });
+
+    await logAdminAction(
+      req.user.id,
+      "admin_created",
+      { type: "admin", id: user._id },
+      { nom: user.nom, email: user.email, label: finalLabel },
+      req,
+    );
+
+    res.status(201).json({
+      msg: "Nouvel administrateur créé ✅",
+      admin: {
+        _id: admin._id,
+        userId: user._id,
+        nom: user.nom,
+        email: user.email,
+        label: admin.label,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
 export const suspendAdmin = async (req, res) => {
   try {
     const { id } = req.params;
     const { reason, until } = req.body;
 
-    if (id === req.user.id) {
+    if (id === req.user.id.toString()) {
       return res
         .status(400)
         .json({ msg: "Vous ne pouvez pas vous suspendre vous-même." });
     }
 
     const targetAdmin = await Admin.findOne({ userId: id });
-    if (!targetAdmin) {
-      return res.status(404).json({ msg: "Admin introuvable" });
-    }
-
+    if (!targetAdmin) return res.status(404).json({ msg: "Admin introuvable" });
     if (targetAdmin.label === "super_admin") {
       return res
         .status(403)
@@ -329,76 +153,70 @@ export const suspendAdmin = async (req, res) => {
   }
 };
 
-export const getPendingCompanies = async (req, res) => {
-  try {
-    const companies = await Company.find({ status: "pending" }).sort({
-      createdAt: -1,
-    });
-    res.json(companies);
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const validateCompany = async (req, res) => {
+export const updateAdminPermissions = async (req, res) => {
   try {
     const { id } = req.params;
-    const company = await Company.findByIdAndUpdate(
-      id,
-      { status: "active" },
-      { new: true },
+    const { permissions } = req.body;
+
+    const targetAdmin = await Admin.findOne({ userId: id });
+    if (!targetAdmin) return res.status(404).json({ msg: "Admin introuvable" });
+    if (targetAdmin.label === "super_admin") {
+      return res.status(403).json({
+        msg: "Impossible de modifier les permissions d'un super admin",
+      });
+    }
+
+    targetAdmin.permissions = { ...targetAdmin.permissions, ...permissions };
+    await targetAdmin.save();
+
+    await logAdminAction(
+      req.user.id,
+      "admin_permissions_updated",
+      { type: "admin", id: targetAdmin._id },
+      { newPermissions: permissions },
+      req,
     );
 
-    if (!company)
-      return res.status(404).json({ msg: "Entreprise introuvable" });
-
-    res.json({ msg: "Entreprise validée avec succès ✅", company });
+    res.json({ msg: "Permissions mises à jour ✅", admin: targetAdmin });
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
 };
 
-export const rejectCompany = async (req, res) => {
+export const updateAdminLabel = async (req, res) => {
   try {
     const { id } = req.params;
-    const company = await Company.findByIdAndUpdate(
-      id,
-      { status: "rejected" },
-      { new: true },
+    const { label } = req.body;
+
+    const validLabels = [
+      "super_admin",
+      "support",
+      "technical",
+      "operational",
+      "recruitment",
+      "moderation",
+      "product",
+    ];
+    if (!validLabels.includes(label)) {
+      return res.status(400).json({ msg: "Label invalide" });
+    }
+
+    const targetAdmin = await Admin.findOne({ userId: id });
+    if (!targetAdmin) return res.status(404).json({ msg: "Admin introuvable" });
+
+    const oldLabel = targetAdmin.label;
+    targetAdmin.label = label;
+    await targetAdmin.save();
+
+    await logAdminAction(
+      req.user.id,
+      "admin_label_changed",
+      { type: "admin", id: targetAdmin._id },
+      { oldLabel, newLabel: label },
+      req,
     );
 
-    if (!company)
-      return res.status(404).json({ msg: "Entreprise introuvable" });
-
-    res.json({ msg: "Entreprise rejetée ❌", company });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const createAdmin = async (req, res) => {
-  try {
-    const { nom, email, motDePasse, forceVerify } = req.body;
-
-    const exist = await User.findOne({ email });
-    if (exist) return res.status(400).json({ msg: "Email déjà utilisé" });
-
-    const hash = await bcrypt.hash(motDePasse, 10);
-
-    const emailVerified = forceVerify !== undefined ? forceVerify : true;
-
-    const user = await User.create({
-      nom,
-      email,
-      motDePasse: hash,
-      role: "admin",
-      statutValidation: "validé",
-      emailVerified: emailVerified,
-    });
-
-    await Admin.create({ userId: user._id });
-
-    res.status(201).json({ msg: "Nouvel administrateur créé ✅", admin: user });
+    res.json({ msg: "Label mis à jour ✅", admin: targetAdmin });
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
@@ -408,54 +226,46 @@ export const deleteAdmin = async (req, res) => {
   try {
     const { id } = req.params;
 
-    if (id === req.user.id)
+    if (id === req.user.id.toString()) {
       return res
         .status(400)
         .json({ msg: "Vous ne pouvez pas vous supprimer vous-même." });
+    }
 
     const adminUser = await User.findById(id);
-    if (!adminUser || adminUser.role !== "admin")
+    if (!adminUser || adminUser.role !== "admin") {
       return res.status(404).json({ msg: "Admin introuvable" });
+    }
 
     const admin = await Admin.findOne({ userId: id });
 
-    if (admin && admin.label === "super_admin") {
-      // Vérifier qu'il reste au moins un super_admin
+    if (admin?.label === "super_admin") {
       const superAdminCount = await Admin.countDocuments({
         label: "super_admin",
         status: "active",
       });
       if (superAdminCount <= 1) {
-        return res.status(400).json({
-          msg: "Impossible de supprimer le dernier super admin.",
-        });
+        return res
+          .status(400)
+          .json({ msg: "Impossible de supprimer le dernier super admin." });
       }
     }
 
-    // Nettoyer les données orphelines
-
-    // 1. Réassigner les tickets de support
     if (admin) {
       await SupportTicket.updateMany(
         { assignedTo: admin._id },
         { $unset: { assignedTo: 1 } },
       );
-    }
-
-    // 2. Réassigner les demandes ANEM
-    if (admin) {
       await AnemRegistration.updateMany(
         { assignedTo: admin._id },
         { $unset: { assignedTo: 1, assignedAt: 1, assignedBy: 1 } },
       );
-
       await CandidateAnemRegistration.updateMany(
         { assignedTo: admin._id },
         { $unset: { assignedTo: 1, assignedAt: 1, assignedBy: 1 } },
       );
     }
 
-    // 3. Logger la suppression avant de supprimer
     await logAdminAction(
       req.user.id,
       "admin_deleted",
@@ -464,14 +274,197 @@ export const deleteAdmin = async (req, res) => {
       req,
     );
 
-    // 4. Supprimer les notifications de l'admin
     await Notification.deleteMany({ userId: id });
-
-    // 5. Supprimer le profil admin et l'utilisateur
     await Admin.findOneAndDelete({ userId: id });
     await User.findByIdAndDelete(id);
 
     res.json({ msg: "Administrateur supprimé et données nettoyées 🗑️" });
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+/* ============================================================
+   UTILISATEURS
+   ============================================================ */
+
+export const getAllUsers = async (req, res) => {
+  try {
+    const {
+      role,
+      status,
+      search,
+      wilaya,
+      proposable,
+      emailVerified,
+      anemStatus,
+      rechercheActif,
+      isWorking,
+      anemId,
+      hasCompany,
+      page = 1,
+      limit = 20,
+    } = req.query;
+
+    let query = {};
+    if (role) query.role = role;
+    if (status) query.accountStatus = status;
+    if (emailVerified) query.emailVerified = emailVerified === "true";
+
+    if (search) {
+      query.$or = [
+        { nom: { $regex: search, $options: "i" } },
+        { email: { $regex: search, $options: "i" } },
+      ];
+    }
+
+    const needsCandidateJoin =
+      wilaya ||
+      proposable === "true" ||
+      anemStatus ||
+      rechercheActif ||
+      isWorking ||
+      anemId;
+
+    if (needsCandidateJoin) {
+      const candidateFilter = {};
+      if (wilaya) {
+        candidateFilter["residence.wilaya"] = {
+          $regex: new RegExp(`^${wilaya}$`, "i"),
+        };
+      }
+      if (proposable === "true") candidateFilter.autoriserProposition = true;
+      if (anemStatus) candidateFilter["anem.status"] = anemStatus;
+      if (rechercheActif === "true" || rechercheActif === "false") {
+        candidateFilter.rechercheActif = rechercheActif === "true";
+      }
+      if (isWorking === "true" || isWorking === "false") {
+        candidateFilter.isWorking = isWorking === "true";
+      }
+      if (anemId) {
+        candidateFilter["anem.anemId"] = { $regex: anemId, $options: "i" };
+      }
+
+      const matchingCandidates = await Candidate.find(candidateFilter)
+        .select("userId")
+        .lean();
+      const matchingUserIds = matchingCandidates.map((c) => c.userId);
+
+      if (query.$or) {
+        query.$and = [{ $or: query.$or }, { _id: { $in: matchingUserIds } }];
+        delete query.$or;
+      } else {
+        query._id = { $in: matchingUserIds };
+      }
+    }
+
+    /* Filtre recruteurs avec / sans entreprise */
+    if (hasCompany === "true" || hasCompany === "false") {
+      const recFilter =
+        hasCompany === "true"
+          ? { companyId: { $ne: null } }
+          : { companyId: null };
+      const recs = await Recruiter.find(recFilter).select("userId").lean();
+      const ids = recs.map((r) => r.userId);
+      if (query.$and) query.$and.push({ _id: { $in: ids } });
+      else if (query._id)
+        query.$and = [{ _id: query._id }, { _id: { $in: ids } }];
+      else query._id = { $in: ids };
+      if (query.$and) delete query._id;
+    }
+
+    const skip = (page - 1) * limit;
+
+    const [users, total] = await Promise.all([
+      User.find(query)
+        .select("-motDePasse")
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(parseInt(limit))
+        .lean(),
+      User.countDocuments(query),
+    ]);
+
+    const userIds = users.map((u) => u._id);
+
+    const [candidates, recruiters] = await Promise.all([
+      Candidate.find({ userId: { $in: userIds } })
+        .select(
+          "userId telephone residence autoriserProposition desiredPosition rechercheActif isWorking ageStatus anem.status anem.anemId employment.companyNameSnapshot",
+        )
+        .lean(),
+      Recruiter.find({ userId: { $in: userIds } })
+        .populate("companyId", "name status anem.status")
+        .select("userId companyId position telephone wilaya")
+        .lean(),
+    ]);
+
+    const candidateMap = new Map(
+      candidates.map((c) => [c.userId.toString(), c]),
+    );
+    const recruiterMap = new Map(
+      recruiters.map((r) => [r.userId.toString(), r]),
+    );
+
+    const recruiterIds = recruiters.map((r) => r._id);
+    const offerCounts = await Offer.aggregate([
+      { $match: { recruteurId: { $in: recruiterIds } } },
+      { $group: { _id: "$recruteurId", count: { $sum: 1 } } },
+    ]);
+    const offerCountMap = new Map(
+      offerCounts.map((o) => [o._id.toString(), o.count]),
+    );
+
+    const enriched = users.map((u) => {
+      const userId = u._id.toString();
+      let details = {};
+
+      if (u.role === "candidat") {
+        const cand = candidateMap.get(userId);
+        if (cand) {
+          details = {
+            telephone: cand.telephone,
+            wilaya: cand.residence?.wilaya || null,
+            autoriserProposition: cand.autoriserProposition,
+            poste: cand.desiredPosition,
+            rechercheActif: cand.rechercheActif,
+            isWorking: cand.isWorking,
+            ageStatus: cand.ageStatus,
+            anemStatus: cand.anem?.status || "not_started",
+            anemId: cand.anem?.anemId || null,
+            companyName: cand.employment?.companyNameSnapshot || null,
+          };
+        }
+      }
+
+      if (u.role === "recruteur") {
+        const rec = recruiterMap.get(userId);
+        if (rec) {
+          details = {
+            entreprise: rec.companyId?.name || null,
+            entrepriseStatus: rec.companyId?.status || null,
+            entrepriseAnem: rec.companyId?.anem?.status || null,
+            position: rec.position,
+            telephone: rec.telephone,
+            wilaya: rec.wilaya,
+            hasCompany: !!rec.companyId,
+            offres: offerCountMap.get(rec._id.toString()) || 0,
+          };
+        }
+      }
+
+      return { ...u, details };
+    });
+
+    res.json({
+      data: enriched,
+      meta: {
+        total,
+        page: parseInt(page),
+        limit: parseInt(limit),
+        totalPages: Math.ceil(total / limit),
+      },
+    });
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
@@ -519,11 +512,9 @@ export const unBanUser = async (req, res) => {
 
     const user = await User.findById(id);
     if (!user) return res.status(404).json({ msg: "Utilisateur introuvable" });
-
     if (user.role === "admin") {
       return res.status(400).json({ msg: "Action inutile sur un admin." });
     }
-
     if (user.accountStatus === "active") {
       return res.status(400).json({ msg: "Cet utilisateur n'est pas banni." });
     }
@@ -536,7 +527,7 @@ export const unBanUser = async (req, res) => {
     await Notification.create({
       userId: user._id,
       message:
-        "Bonne nouvelle ! Votre compte a été réactivé par l'administration. Vous pouvez à nouveau vous connecter.",
+        "Bonne nouvelle ! Votre compte a été réactivé par l'administration.",
       type: "info",
     });
 
@@ -548,152 +539,7 @@ export const unBanUser = async (req, res) => {
       req,
     );
 
-    res.json({ msg: `L'utilisateur ${user.nom} a été débanni et réactivé ✅` });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const getAllUsers = async (req, res) => {
-  try {
-    const {
-      role,
-      status,
-      search,
-      wilaya,
-      proposable,
-      emailVerified,
-      page = 1,
-      limit = 20,
-    } = req.query;
-
-    let query = {};
-    if (role) query.role = role;
-    if (status) query.accountStatus = status;
-    if (emailVerified) query.emailVerified = emailVerified === "true";
-
-    if (search) {
-      query.$or = [
-        { nom: { $regex: search, $options: "i" } },
-        { email: { $regex: search, $options: "i" } },
-      ];
-    }
-
-    // FIX #5: Apply wilaya and proposable filters at DB level BEFORE pagination
-    if (wilaya || proposable === "true") {
-      let candidateFilter = {};
-      if (wilaya) {
-        candidateFilter["residence.wilaya"] = {
-          $regex: new RegExp(`^${wilaya}$`, "i"),
-        };
-      }
-      if (proposable === "true") {
-        candidateFilter.autoriserProposition = true;
-      }
-
-      const matchingCandidates = await Candidate.find(candidateFilter)
-        .select("userId")
-        .lean();
-      const matchingUserIds = matchingCandidates.map((c) => c.userId);
-
-      // Combine with existing query
-      if (query.$or) {
-        // If we already have $or from search, we need $and
-        query.$and = [{ $or: query.$or }, { _id: { $in: matchingUserIds } }];
-        delete query.$or;
-      } else {
-        query._id = { $in: matchingUserIds };
-      }
-    }
-
-    const skip = (page - 1) * limit;
-
-    const [users, total] = await Promise.all([
-      User.find(query)
-        .select("-motDePasse")
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(parseInt(limit))
-        .lean(),
-      User.countDocuments(query),
-    ]);
-
-    const userIds = users.map((u) => u._id);
-
-    const [candidates, recruiters] = await Promise.all([
-      Candidate.find({ userId: { $in: userIds } })
-        .select(
-          "userId telephone residence autoriserProposition desiredPosition",
-        )
-        .lean(),
-      Recruiter.find({ userId: { $in: userIds } })
-        .populate("companyId", "name")
-        .select("userId status companyId")
-        .lean(),
-    ]);
-
-    const candidateMap = new Map(
-      candidates.map((c) => [c.userId.toString(), c]),
-    );
-    const recruiterMap = new Map(
-      recruiters.map((r) => [r.userId.toString(), r]),
-    );
-
-    const recruiterIds = recruiters.map((r) => r._id);
-    const offerCounts = await Offer.aggregate([
-      { $match: { recruteurId: { $in: recruiterIds } } },
-      { $group: { _id: "$recruteurId", count: { $sum: 1 } } },
-    ]);
-
-    const offerCountMap = new Map(
-      offerCounts.map((o) => [o._id.toString(), o.count]),
-    );
-
-    const enriched = users.map((u) => {
-      const userId = u._id.toString();
-      let details = {};
-
-      if (u.role === "candidat") {
-        const cand = candidateMap.get(userId);
-        if (cand) {
-          details = {
-            telephone: cand.telephone,
-            wilaya: cand.residence?.wilaya || null,
-            autoriserProposition: cand.autoriserProposition,
-            poste: cand.desiredPosition,
-          };
-        }
-      }
-
-      if (u.role === "recruteur") {
-        const rec = recruiterMap.get(userId);
-        if (rec) {
-          details = {
-            entreprise: rec.companyId?.name || "Inconnue",
-            recruiterStatus: rec.status,
-            offres: offerCountMap.get(rec._id.toString()) || 0,
-          };
-        }
-      }
-
-      return {
-        ...u,
-        accountStatus: u.accountStatus,
-        details,
-      };
-    });
-
-    // No more post-pagination filtering needed — it's already in the DB query
-
-    res.json({
-      data: enriched,
-      meta: {
-        total,
-        page: parseInt(page),
-        limit: parseInt(limit),
-        totalPages: Math.ceil(total / limit),
-      },
-    });
+    res.json({ msg: `L'utilisateur ${user.nom} a été débanni ✅` });
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
@@ -710,7 +556,134 @@ export const sendMessageToUser = async (req, res) => {
       type: "info",
     });
 
+    await logAdminAction(
+      req.user.id,
+      "user_message_sent",
+      { type: "user", id },
+      { message },
+      req,
+    );
+
     res.json({ msg: "Notification envoyée ✅" });
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+export const getCandidateDetailsAdmin = async (req, res) => {
+  try {
+    const candidate = await Candidate.findById(req.params.id).populate(
+      "userId",
+    );
+    if (!candidate)
+      return res.status(404).json({ msg: "Candidat introuvable" });
+    res.json(candidate);
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+/* ============================================================
+   OFFRES (le pipeline ANEM reste le seul lieu de validation)
+   ============================================================ */
+
+export const getOfferDetailsAdmin = async (req, res) => {
+  try {
+    const offer = await Offer.findById(req.params.id)
+      .populate("companyId", "name logo status website location anem")
+      .populate({
+        path: "recruteurId",
+        select: "userId position telephone",
+        populate: { path: "userId", select: "nom email" },
+      });
+
+    if (!offer) return res.status(404).json({ msg: "Offre introuvable." });
+    res.json(offer);
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+export const updateOfferByAdmin = async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const existing = await Offer.findById(id);
+    if (!existing) return res.status(404).json({ msg: "Offre introuvable" });
+    if (existing.isDead) {
+      return res.status(400).json({
+        msg: "Cette offre est définitivement refusée et ne peut plus être modifiée.",
+        code: "OFFER_DEAD",
+      });
+    }
+
+    const allowedFields = [
+      "titre",
+      "description",
+      "requirements",
+      "domaine",
+      "type",
+      "salaryMin",
+      "salaryMax",
+      "experienceLevel",
+      "skills",
+      "wilaya",
+      "visibility",
+      "hiresNeeded",
+    ];
+    const updates = Object.fromEntries(
+      Object.entries(req.body).filter(([k]) => allowedFields.includes(k)),
+    );
+
+    const offer = await Offer.findByIdAndUpdate(
+      id,
+      { $set: updates },
+      { new: true },
+    );
+
+    await logAdminAction(
+      req.user.id,
+      "offer_updated_by_admin",
+      { type: "offer", id: offer._id },
+      { updates },
+      req,
+    );
+
+    res.json({ msg: "Offre modifiée par l'admin ✅", offer });
+  } catch (err) {
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+export const toggleOfferVisibility = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { actif } = req.body;
+
+    const offer = await Offer.findById(id);
+    if (!offer) return res.status(404).json({ msg: "Offre introuvable" });
+
+    if (actif && (offer.isDead || offer.validationStatus !== "approved")) {
+      return res.status(400).json({
+        msg: "Seules les offres approuvées peuvent être activées.",
+      });
+    }
+
+    offer.actif = !!actif;
+    await offer.save();
+
+    await logAdminAction(
+      req.user.id,
+      actif ? "offer_activated_admin" : "offer_deactivated_admin",
+      { type: "offer", id: offer._id },
+      {},
+      req,
+    );
+
+    res.json({
+      msg: `Offre ${actif ? "activée" : "désactivée"} avec succès`,
+      offer,
+    });
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
@@ -724,7 +697,20 @@ export const deleteOfferAdmin = async (req, res) => {
     const offer = await Offer.findById(id).populate("recruteurId");
     if (!offer) return res.status(404).json({ msg: "Offre introuvable" });
 
-    if (offer.recruteurId && offer.recruteurId.userId) {
+    const pendingHire = await StatusRequest.findOne({
+      offerId: offer._id,
+      type: "hire",
+      status: "pending",
+    }).select("_id");
+    if (pendingHire) {
+      return res.status(409).json({
+        msg: "Une embauche liée à cette offre est en attente de validation. Traitez-la avant de supprimer l'offre.",
+        code: "PENDING_HIRE_EXISTS",
+        statusRequestId: pendingHire._id,
+      });
+    }
+
+    if (offer.recruteurId?.userId) {
       await Notification.create({
         userId: offer.recruteurId.userId,
         message: `Votre offre "${offer.titre}" a été supprimée. Motif : ${
@@ -734,13 +720,253 @@ export const deleteOfferAdmin = async (req, res) => {
       });
     }
 
+    await AnemOffer.deleteOne({ offerId: offer._id });
     await Offer.findByIdAndDelete(id);
+
+    await logAdminAction(
+      req.user.id,
+      "offer_deleted",
+      { type: "offer", id },
+      { motif },
+      req,
+    );
 
     res.json({ msg: "Offre supprimée et recruteur notifié 🗑️" });
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
 };
+
+/* ============================================================
+   MATCHING MANUEL
+   ============================================================ */
+
+export const getManualSelectionOffers = async (req, res) => {
+  try {
+    const {
+      minProposals,
+      maxProposals,
+      startDate,
+      endDate,
+      sortBy = "datePublication",
+    } = req.query;
+
+    const pipeline = [
+      {
+        $match: {
+          actif: true,
+          candidateSearchMode: "manual",
+          validationStatus: "approved",
+          isRecruiterDeleted: { $ne: true },
+        },
+      },
+    ];
+
+    if (startDate || endDate) {
+      const dateFilter = {};
+      if (startDate) dateFilter.$gte = new Date(startDate);
+      if (endDate) dateFilter.$lte = new Date(endDate);
+      pipeline[0].$match.datePublication = dateFilter;
+    }
+
+    pipeline.push({
+      $lookup: {
+        from: "applications",
+        let: { offerId: "$_id" },
+        pipeline: [
+          {
+            $match: {
+              $expr: {
+                $and: [
+                  { $eq: ["$offerId", "$$offerId"] },
+                  { $eq: ["$source", "admin_proposal"] },
+                ],
+              },
+            },
+          },
+          { $count: "count" },
+        ],
+        as: "adminProposals",
+      },
+    });
+
+    pipeline.push({
+      $addFields: {
+        proposalCount: {
+          $ifNull: [{ $arrayElemAt: ["$adminProposals.count", 0] }, 0],
+        },
+      },
+    });
+
+    if (minProposals !== undefined || maxProposals !== undefined) {
+      const countMatch = {};
+      if (minProposals !== undefined) countMatch.$gte = parseInt(minProposals);
+      if (maxProposals !== undefined) countMatch.$lte = parseInt(maxProposals);
+      pipeline.push({ $match: { proposalCount: countMatch } });
+    }
+
+    pipeline.push(
+      {
+        $lookup: {
+          from: "recruiters",
+          localField: "recruteurId",
+          foreignField: "_id",
+          as: "recruteur",
+        },
+      },
+      { $unwind: { path: "$recruteur", preserveNullAndEmptyArrays: true } },
+      {
+        $lookup: {
+          from: "companies",
+          localField: "companyId",
+          foreignField: "_id",
+          as: "company",
+        },
+      },
+      { $unwind: { path: "$company", preserveNullAndEmptyArrays: true } },
+      {
+        $sort:
+          sortBy === "lastModified"
+            ? { updatedAt: -1 }
+            : { datePublication: -1 },
+      },
+    );
+
+    const offers = await Offer.aggregate(pipeline);
+    res.json(offers);
+  } catch (err) {
+    console.error("Erreur Manual Matching:", err);
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+export const proposeCandidateToOffer = async (req, res) => {
+  try {
+    const { candidatId, offreId } = req.body;
+
+    const offer = await Offer.findById(offreId).populate("recruteurId");
+    if (!offer) return res.status(404).json({ msg: "Offre introuvable" });
+
+    let candidate = await Candidate.findById(candidatId).populate("userId");
+    if (!candidate) {
+      candidate = await Candidate.findOne({ userId: candidatId }).populate(
+        "userId",
+      );
+    }
+    if (!candidate)
+      return res.status(404).json({ msg: "Candidat introuvable" });
+
+    if (!candidate.userId?.emailVerified) {
+      return res.status(400).json({ msg: "Email candidat non vérifié." });
+    }
+
+    const propCompletion = calculateProfileCompletion(
+      candidate,
+      candidate.userId,
+    );
+    const propEligibility = await getFullEligibility(
+      candidate,
+      candidate.userId,
+      propCompletion,
+    );
+
+    if (!propEligibility.canApply) {
+      return res.status(403).json({
+        msg: `Ce candidat n'est pas éligible : ${
+          REASON_MESSAGES[propEligibility.reasonCode] || "condition non remplie"
+        }`,
+        code: propEligibility.reasonCode,
+      });
+    }
+    if (!candidate.autoriserProposition) {
+      return res
+        .status(403)
+        .json({ msg: "Ce candidat refuse les propositions." });
+    }
+    if (!candidate.cvs || candidate.cvs.length === 0) {
+      return res.status(400).json({
+        msg: "Impossible de proposer ce candidat : il n'a pas de CV.",
+      });
+    }
+
+    const existingApp = await Application.findOne({
+      offerId: offreId,
+      candidateId: candidate._id,
+    });
+    if (existingApp) {
+      return res.status(400).json({ msg: "Candidat déjà positionné." });
+    }
+
+    const lastCv = candidate.cvs[candidate.cvs.length - 1].url;
+
+    await Application.create({
+      offerId: offreId,
+      candidateId: candidate._id,
+      cvUrl: lastCv,
+      candidateStatus: "envoyee",
+      recruiterStatus: "nouvelle",
+      source: "admin_proposal",
+      proposedBy: req.user.id,
+      proposedAt: new Date(),
+      coverLetter:
+        "Recommandation Admin : ce profil correspond aux critères de l'offre.",
+      offerSnapshot: {
+        titre: offer.titre,
+        companyId: offer.companyId,
+        type: offer.type,
+      },
+    });
+
+    const { syncNombreCandidatures } =
+      await import("./recruitmentFlowController.js");
+    await Offer.findByIdAndUpdate(offer._id, {
+      $inc: { candidaturesRecues: 1 },
+    });
+    await syncNombreCandidatures(offer._id);
+
+    if (offer.recruteurId?.userId) {
+      await Notification.create({
+        userId: offer.recruteurId.userId,
+        message: `Un administrateur vous a proposé un candidat (${candidate.userId.nom}) pour votre offre "${offer.titre}".`,
+        type: "validation",
+        meta: { category: "application" },
+      });
+    }
+    await Notification.create({
+      userId: candidate.userId._id,
+      message: `Votre profil a été recommandé par un administrateur pour l'offre "${offer.titre}".`,
+      type: "info",
+      meta: { category: "application" },
+    });
+
+    await logAdminAction(
+      req.user.id,
+      "candidate_proposed",
+      { type: "application" },
+      { offerId: offreId, candidateId: candidate._id },
+      req,
+    );
+
+    const currentProposals = await Application.countDocuments({
+      offerId: offreId,
+      source: "admin_proposal",
+    });
+
+    let msg = "Candidat proposé avec succès ✅";
+    if (offer.hiresNeeded && currentProposals >= offer.hiresNeeded) {
+      msg += ` (quota atteint : ${currentProposals}/${offer.hiresNeeded})`;
+    }
+
+    res.json({ msg, currentProposals, hiresNeeded: offer.hiresNeeded });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ msg: err.message });
+  }
+};
+
+/* ============================================================
+   STATISTIQUES & LOGS
+   ============================================================ */
 
 export const getGlobalStats = async (req, res) => {
   try {
@@ -756,71 +982,103 @@ export const getGlobalStats = async (req, res) => {
       totalOffres,
       offresActives,
       pendingOffers,
+      anemOffersToProcess,
       newOffersThisMonth,
       applicationStats,
-      pendingRecruiters,
-      pendingCompanies,
+      companyRequestsPending,
+      companyAnemPending,
+      totalCompanies,
+      activeCompanies,
+      companiesWithoutRecruiter,
       openTickets,
-      pendingAnem,
       pendingCandidateAnem,
       recentAdminActions,
+      pendingStatusRequests,
+      pendingSeniorPermissions, // ← AJOUTER
     ] = await Promise.all([
       User.countDocuments({ derniereConnexion: { $gt: fifteenMinutesAgo } }),
       User.countDocuments(),
       User.countDocuments({ createdAt: { $gte: thirtyDaysAgo } }),
       User.aggregate([{ $group: { _id: "$role", count: { $sum: 1 } } }]),
       Offer.countDocuments(),
-      Offer.countDocuments({ actif: true, validationStatus: "approved" }),
-      Offer.countDocuments({ validationStatus: "pending" }),
+      Offer.countDocuments({
+        actif: true,
+        validationStatus: "approved",
+        isRecruiterDeleted: { $ne: true },
+        isDeletedByRecruiter: { $ne: true },
+      }),
+      AnemOffer.countDocuments({ status: "pending_review" }),
+
+      AnemOffer.countDocuments({
+        status: { $in: ["pending_review", "content_approved"] },
+      }),
       Offer.countDocuments({ createdAt: { $gte: thirtyDaysAgo } }),
       Application.aggregate([
         { $group: { _id: "$status", count: { $sum: 1 } } },
       ]),
-
-      Recruiter.countDocuments({
-        status: { $in: ["pending_validation", "pending_revalidation"] },
+      CompanyRequest.countDocuments({
+        status: { $in: ["pending", "info_requested"] },
       }),
-      Company.countDocuments({ status: "pending" }),
+
+      AnemRegistration.countDocuments({
+        status: { $in: ["pending", "in_progress"] }, // ← modifié
+      }),
+      Company.countDocuments(),
+      Company.countDocuments({ status: "active", "anem.status": "registered" }),
+      Company.aggregate([
+        {
+          $lookup: {
+            from: "recruiters",
+            localField: "_id",
+            foreignField: "companyId",
+            as: "r",
+          },
+        },
+        { $match: { $expr: { $eq: [{ $size: "$r" }, 0] } } },
+        { $count: "count" },
+      ]),
       SupportTicket.countDocuments({
         status: { $in: ["open", "in_progress"] },
       }),
-      AnemRegistration.countDocuments({
-        status: { $in: ["pending", "pending_verification"] },
-      }),
-      // NEW:
       CandidateAnemRegistration.countDocuments({
-        status: { $in: ["pending", "pending_verification"] },
+        status: { $in: ["pending", "pending_verification", "in_progress"] }, // ← modifié
       }),
+
       AdminLog.find()
         .populate("adminId", "nom")
         .sort({ createdAt: -1 })
         .limit(10),
+      StatusRequest.countDocuments({
+        status: "pending",
+      }),
+      Candidate.countDocuments({
+        ageStatus: "senior",
+        "seniorPermission.status": "pending",
+      }),
     ]);
 
     const roleMap = {};
-    usersByRole.forEach((r) => {
-      roleMap[r._id] = r.count;
-    });
+    usersByRole.forEach((r) => (roleMap[r._id] = r.count));
 
     const statsCandidatures = {};
-    applicationStats.forEach((s) => {
-      statsCandidatures[s._id] = s.count;
-    });
+    applicationStats.forEach((s) => (statsCandidatures[s._id] = s.count));
+
+    const anemCandidatesTotal = pendingCandidateAnem + pendingSeniorPermissions;
 
     const pendingTasks = {
-      recruiters: pendingRecruiters,
-      companies: pendingCompanies,
-      offers: pendingOffers,
+      companyRequests: companyRequestsPending,
+      companyAnem: companyAnemPending,
+      offers: anemOffersToProcess,
       tickets: openTickets,
-      anemCandidates: pendingCandidateAnem,
-      anemRecruiters: pendingAnem,
+      anemCandidates: anemCandidatesTotal,
+      statusRequests: pendingStatusRequests,
       total:
-        pendingRecruiters +
-        pendingCompanies +
-        pendingOffers +
+        companyRequestsPending +
+        companyAnemPending +
+        anemOffersToProcess +
         openTickets +
-        pendingAnem +
-        pendingCandidateAnem,
+        anemCandidatesTotal +
+        pendingStatusRequests,
     };
 
     res.json({
@@ -835,6 +1093,11 @@ export const getGlobalStats = async (req, res) => {
         actives: offresActives,
         pending: pendingOffers,
         newThisMonth: newOffersThisMonth,
+      },
+      companies: {
+        total: totalCompanies,
+        active: activeCompanies,
+        withoutRecruiter: companiesWithoutRecruiter[0]?.count || 0,
       },
       candidatures: statsCandidatures,
       pendingTasks,
@@ -866,7 +1129,6 @@ export const getTrends = async (req, res) => {
           },
         },
       ]),
-
       Offer.aggregate([
         { $match: { createdAt: { $gte: startDate } } },
         {
@@ -876,7 +1138,6 @@ export const getTrends = async (req, res) => {
           },
         },
       ]),
-
       Application.aggregate([
         { $match: { datePostulation: { $gte: startDate } } },
         {
@@ -895,7 +1156,6 @@ export const getTrends = async (req, res) => {
       const d = new Date();
       d.setDate(d.getDate() - i);
       const dateStr = d.toISOString().split("T")[0];
-
       statsMap.set(dateStr, {
         date: dateStr,
         users: 0,
@@ -905,252 +1165,22 @@ export const getTrends = async (req, res) => {
     }
 
     rawUsers.forEach((u) => {
-      const date = u._id.date;
-      if (statsMap.has(date)) {
-        statsMap.get(date).users += u.count;
-      }
+      if (statsMap.has(u._id.date)) statsMap.get(u._id.date).users += u.count;
     });
-
     rawOffers.forEach((o) => {
-      const date = o._id;
-      if (statsMap.has(date)) {
-        statsMap.get(date).offers += o.count;
-      }
+      if (statsMap.has(o._id)) statsMap.get(o._id).offers += o.count;
     });
-
     rawApplications.forEach((a) => {
-      const date = a._id;
-      if (statsMap.has(date)) {
-        statsMap.get(date).applications += a.count;
-      }
+      if (statsMap.has(a._id)) statsMap.get(a._id).applications += a.count;
     });
 
     const chartData = Array.from(statsMap.values()).sort(
       (a, b) => new Date(a.date) - new Date(b.date),
     );
 
-    res.json({
-      data: chartData,
-      period: days,
-    });
+    res.json({ data: chartData, period: days });
   } catch (err) {
     res.status(500).json({ msg: err.message });
-  }
-};
-
-export const getManualSelectionOffers = async (req, res) => {
-  try {
-    const {
-      minProposals,
-      maxProposals,
-      startDate,
-      endDate,
-      sortBy = "datePublication",
-    } = req.query;
-
-    const pipeline = [
-      {
-        $match: {
-          actif: true,
-          candidateSearchMode: "manual",
-          validationStatus: "approved",
-        },
-      },
-    ];
-
-    if (startDate || endDate) {
-      const dateFilter = {};
-      if (startDate) dateFilter.$gte = new Date(startDate);
-      if (endDate) dateFilter.$lte = new Date(endDate);
-      pipeline[0].$match.datePublication = dateFilter;
-    }
-
-    pipeline.push({
-      $lookup: {
-        from: "applications",
-        let: { offerId: "$_id" },
-        pipeline: [
-          {
-            $match: {
-              $expr: {
-                $and: [
-                  { $eq: ["$offerId", "$$offerId"] },
-                  { $eq: ["$source", "admin_proposal"] }, // Correction: on compte les propositions admin
-                ],
-              },
-            },
-          },
-          { $count: "count" },
-        ],
-        as: "adminProposals",
-      },
-    });
-
-    pipeline.push({
-      $addFields: {
-        proposalCount: {
-          $ifNull: [{ $arrayElemAt: ["$adminProposals.count", 0] }, 0],
-        },
-        // PHASE 1: On s'assure que hiresNeeded est bien exposé au frontend
-        hiresNeeded: { $ifNull: ["$hiresNeeded", "Non spécifié"] },
-      },
-    });
-
-    if (minProposals !== undefined || maxProposals !== undefined) {
-      const countMatch = {};
-      if (minProposals !== undefined) countMatch.$gte = parseInt(minProposals);
-      if (maxProposals !== undefined) countMatch.$lte = parseInt(maxProposals);
-      pipeline.push({ $match: { proposalCount: countMatch } });
-    }
-
-    pipeline.push(
-      {
-        $lookup: {
-          from: "recruiters",
-          localField: "recruteurId",
-          foreignField: "_id",
-          as: "recruteur",
-        },
-      },
-      { $unwind: "$recruteur" },
-      {
-        $lookup: {
-          from: "companies",
-          localField: "companyId",
-          foreignField: "_id",
-          as: "company",
-        },
-      },
-      { $unwind: "$company" },
-    );
-
-    let sortStage = {};
-    if (sortBy === "lastModified") {
-      sortStage = { updatedAt: -1 };
-    } else {
-      sortStage = { datePublication: -1 };
-    }
-    pipeline.push({ $sort: sortStage });
-
-    const offers = await Offer.aggregate(pipeline);
-
-    res.json(offers);
-  } catch (err) {
-    console.error("Erreur Manual Matching:", err);
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const proposeCandidateToOffer = async (req, res) => {
-  try {
-    const { candidatId, offreId } = req.body;
-
-    const offer = await Offer.findById(offreId).populate("recruteurId");
-    if (!offer) {
-      return res.status(404).json({ msg: "Offre introuvable" });
-    }
-
-    let candidate = await Candidate.findById(candidatId).populate("userId");
-
-    if (!candidate) {
-      candidate = await Candidate.findOne({ userId: candidatId }).populate(
-        "userId",
-      );
-    }
-
-    if (!candidate) {
-      return res.status(404).json({ msg: "Candidat introuvable" });
-    }
-
-    if (!candidate.userId?.emailVerified) {
-      return res.status(400).json({ msg: "Email candidat non vérifié." });
-    }
-
-    if (!candidate.autoriserProposition) {
-      return res
-        .status(403)
-        .json({ msg: "Ce candidat refuse les propositions." });
-    }
-
-    if (!candidate.cvs || candidate.cvs.length === 0) {
-      return res.status(400).json({
-        msg: "Impossible de proposer ce candidat : il n'a pas de CV.",
-      });
-    }
-
-    const existingApp = await Application.findOne({
-      offerId: offreId,
-      candidateId: candidate._id,
-    });
-
-    if (existingApp) {
-      return res.status(400).json({ msg: "Candidat déjà positionné." });
-    }
-    const lastCv = candidate.cvs[candidate.cvs.length - 1].url;
-
-    await Application.create({
-      offerId: offreId,
-      candidateId: candidate._id,
-      cvUrl: lastCv,
-
-      candidateStatus: "envoyee",
-      recruiterStatus: "nouvelle",
-
-      source: "admin_proposal",
-      proposedBy: req.user.id,
-      proposedAt: new Date(),
-
-      coverLetter:
-        "Recommandation Admin : Ce profil correspond parfaitement aux critères de l’offre.",
-
-      offerSnapshot: {
-        titre: offer.titre,
-        companyId: offer.companyId,
-        type: offer.type,
-      },
-    });
-
-    // Nouvelle candidature via proposition admin : historique +1, recompute actif
-    const { syncNombreCandidatures } =
-      await import("./recruitmentFlowController.js");
-    await Offer.findByIdAndUpdate(offer._id, {
-      $inc: { candidaturesRecues: 1 },
-    });
-    await syncNombreCandidatures(offer._id);
-    await offer.save();
-
-    if (offer.recruteurId?.userId) {
-      await Notification.create({
-        userId: offer.recruteurId.userId,
-        message: `Un administrateur vous a proposé un candidat recommandé (${candidate.userId.nom}) pour votre offre "${offer.titre}".`,
-        type: "validation",
-      });
-    }
-
-    await Notification.create({
-      userId: candidate.userId._id,
-      message: `Bonne nouvelle ! Votre profil a été recommandé par un administrateur pour l'offre "${offer.titre}".`,
-      type: "info",
-    });
-
-    // --- PHASE 1: Feedback pour l'Admin sur son quota ---
-    const currentProposals = await Application.countDocuments({
-      offerId: offreId,
-      source: "admin_proposal",
-    });
-
-    let msg = "Candidat proposé avec succès ✅";
-
-    // Si l'admin a atteint ou dépassé le nombre de candidats demandés par le recruteur
-    if (offer.hiresNeeded && currentProposals >= offer.hiresNeeded) {
-      msg += ` (Note: Vous avez atteint le quota demandé par le recruteur : ${currentProposals}/${offer.hiresNeeded})`;
-    }
-
-    return res.json({ msg, currentProposals, hiresNeeded: offer.hiresNeeded });
-    // ----------------------------------------------------
-  } catch (err) {
-    console.error(err);
-    return res.status(500).json({ msg: err.message });
   }
 };
 
@@ -1194,657 +1224,4 @@ export const getAdminLogs = async (req, res) => {
   } catch (err) {
     res.status(500).json({ msg: err.message });
   }
-};
-
-export const getPendingOffers = async (req, res) => {
-  try {
-    const { page = 1, limit = 20, sortBy = "createdAt" } = req.query;
-
-    const offers = await Offer.find({ validationStatus: "pending" })
-      .populate("companyId", "name logo")
-      .populate({
-        path: "recruteurId",
-        select: "userId position",
-        populate: { path: "userId", select: "nom email" },
-      })
-      .sort({ [sortBy]: -1 })
-      .skip((page - 1) * limit)
-      .limit(parseInt(limit));
-
-    const total = await Offer.countDocuments({ validationStatus: "pending" });
-
-    res.json({
-      data: offers,
-      meta: {
-        total,
-        page: parseInt(page),
-        limit: parseInt(limit),
-        totalPages: Math.ceil(total / limit),
-      },
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const approveOffer = async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    const offer = await Offer.findById(id).populate("recruteurId");
-    if (!offer) return res.status(404).json({ msg: "Offre introuvable." });
-
-    offer.validationStatus = "approved";
-    offer.actif = true;
-    offer.datePublication = new Date();
-    offer.validationHistory.push({
-      status: "approved",
-      adminId: req.user.id,
-    });
-    await offer.save();
-
-    if (offer.recruteurId && offer.recruteurId.userId) {
-      await Notification.create({
-        userId: offer.recruteurId.userId,
-        message: `Votre offre "${offer.titre}" a été approuvée et est maintenant visible.`,
-        type: "validation",
-      });
-    }
-
-    await logAdminAction(
-      req.user.id,
-      "offer_approved",
-      { type: "offer", id: offer._id },
-      {},
-      req,
-    );
-
-    res.json({ msg: "Offre approuvée ✅", offer });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const rejectOffer = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { reason, requestChanges } = req.body;
-
-    const offer = await Offer.findById(id).populate("recruteurId");
-    if (!offer) return res.status(404).json({ msg: "Offre introuvable." });
-
-    offer.validationStatus = requestChanges ? "changes_requested" : "rejected";
-    offer.rejectionReason = reason;
-    offer.validationHistory.push({
-      status: offer.validationStatus,
-      message: reason,
-      adminId: req.user.id,
-    });
-    await offer.save();
-
-    const msgType = requestChanges
-      ? `Des modifications sont demandées pour votre offre "${offer.titre}": ${reason}`
-      : `Votre offre "${offer.titre}" a été refusée: ${reason}`;
-
-    if (offer.recruteurId && offer.recruteurId.userId) {
-      await Notification.create({
-        userId: offer.recruteurId.userId,
-        message: msgType,
-        type: "alerte",
-      });
-    }
-
-    await logAdminAction(
-      req.user.id,
-      requestChanges ? "offer_changes_requested" : "offer_rejected",
-      { type: "offer", id: offer._id },
-      { reason },
-      req,
-    );
-
-    res.json({
-      msg: requestChanges ? "Modifications demandées." : "Offre refusée.",
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const requestRecruiterDocuments = async (req, res) => {
-  try {
-    const { recruiterId } = req.params;
-    const { type, message, requiredDocuments, requiredFields } = req.body;
-
-    const recruiter = await Recruiter.findById(recruiterId).populate("userId");
-    if (!recruiter) {
-      return res.status(404).json({ msg: "Recruteur introuvable." });
-    }
-
-    recruiter.status =
-      type === "document" ? "pending_documents" : "pending_info";
-    recruiter.validationRequests.push({
-      type,
-      message,
-      requiredDocuments,
-      requiredFields,
-      status: "pending",
-    });
-    await recruiter.save();
-
-    await Notification.create({
-      userId: recruiter.userId._id,
-      message: `Action requise : ${message}`,
-      type: "alerte",
-    });
-
-    await logAdminAction(
-      req.user.id,
-      "recruiter_documents_requested",
-      { type: "recruiter", id: recruiter._id },
-      { requestType: type, message },
-      req,
-    );
-
-    res.json({ msg: "Demande envoyée au recruteur ✅" });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const updateAdminPermissions = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { permissions } = req.body;
-
-    const targetAdmin = await Admin.findOne({ userId: id });
-    if (!targetAdmin) {
-      return res.status(404).json({ msg: "Admin introuvable" });
-    }
-
-    if (targetAdmin.label === "super_admin") {
-      return res.status(403).json({
-        msg: "Impossible de modifier les permissions d'un super admin",
-      });
-    }
-
-    targetAdmin.permissions = { ...targetAdmin.permissions, ...permissions };
-    await targetAdmin.save();
-
-    await logAdminAction(
-      req.user.id,
-      "admin_permissions_updated",
-      { type: "admin", id: targetAdmin._id },
-      { newPermissions: permissions },
-      req,
-    );
-
-    res.json({ msg: "Permissions mises à jour ✅", admin: targetAdmin });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const updateAdminLabel = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { label } = req.body;
-
-    const validLabels = [
-      "super_admin",
-      "support",
-      "technical",
-      "operational",
-      "recruitment",
-      "moderation",
-      "product",
-    ];
-
-    if (!validLabels.includes(label)) {
-      return res.status(400).json({ msg: "Label invalide" });
-    }
-
-    const targetAdmin = await Admin.findOne({ userId: id });
-    if (!targetAdmin) {
-      return res.status(404).json({ msg: "Admin introuvable" });
-    }
-
-    const oldLabel = targetAdmin.label;
-    targetAdmin.label = label;
-    await targetAdmin.save();
-
-    await logAdminAction(
-      req.user.id,
-      "admin_label_changed",
-      { type: "admin", id: targetAdmin._id },
-      { oldLabel, newLabel: label },
-      req,
-    );
-
-    res.json({ msg: "Label mis à jour ✅", admin: targetAdmin });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const createCompanyByAdmin = async (req, res) => {
-  try {
-    const { name, website, description, industry, location, size, logo } =
-      req.body;
-
-    if (!name) {
-      return res
-        .status(400)
-        .json({ msg: "Le nom de l'entreprise est obligatoire." });
-    }
-
-    const existingCompany = await Company.findOne({
-      name: { $regex: new RegExp(`^${name}$`, "i") },
-    });
-
-    if (existingCompany) {
-      return res
-        .status(400)
-        .json({ msg: "Une entreprise avec ce nom existe déjà." });
-    }
-
-    const company = await Company.create({
-      name,
-      website,
-      description,
-      industry,
-      location,
-      size,
-      logo,
-      status: "active",
-    });
-
-    await logAdminAction(
-      req.user.id,
-      "company_created_by_admin",
-      { type: "company", id: company._id },
-      { name },
-      req,
-    );
-
-    res.status(201).json({
-      msg: "Entreprise créée avec succès ✅",
-      company,
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const getCompanyRecruiters = async (req, res) => {
-  try {
-    const { companyId } = req.params;
-
-    const company = await Company.findById(companyId);
-    if (!company) {
-      return res.status(404).json({ msg: "Entreprise introuvable." });
-    }
-
-    const recruiters = await Recruiter.find({ companyId })
-      .populate("userId", "nom email createdAt")
-      .sort({ isAdmin: -1, createdAt: 1 });
-
-    res.json({
-      company: {
-        _id: company._id,
-        name: company.name,
-        status: company.status,
-      },
-      recruiters,
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const assignCompanyAdmin = async (req, res) => {
-  try {
-    const { companyId, recruiterId } = req.body;
-
-    const company = await Company.findById(companyId);
-    if (!company) {
-      return res.status(404).json({ msg: "Entreprise introuvable." });
-    }
-
-    const recruiter = await Recruiter.findById(recruiterId).populate("userId");
-    if (!recruiter) {
-      return res.status(404).json({ msg: "Recruteur introuvable." });
-    }
-
-    if (recruiter.companyId.toString() !== companyId) {
-      return res.status(400).json({
-        msg: "Ce recruteur n'appartient pas à cette entreprise.",
-      });
-    }
-
-    if (recruiter.status !== "validated") {
-      return res.status(400).json({
-        msg: "Le recruteur doit être validé avant de devenir administrateur.",
-      });
-    }
-
-    recruiter.isAdmin = true;
-    recruiter.permissions.editCompany = true;
-    recruiter.permissions.manageTeam = true;
-    await recruiter.save();
-
-    await Notification.create({
-      userId: recruiter.userId._id,
-      message: `Vous êtes maintenant administrateur de l'entreprise "${company.name}".`,
-      type: "validation",
-    });
-
-    await logAdminAction(
-      req.user.id,
-      "company_admin_assigned",
-      { type: "recruiter", id: recruiter._id },
-      { companyId, companyName: company.name },
-      req,
-    );
-
-    res.json({
-      msg: `${recruiter.userId.nom} est maintenant administrateur de ${company.name} ✅`,
-      recruiter,
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const removeCompanyAdmin = async (req, res) => {
-  try {
-    const { recruiterId } = req.params;
-
-    const recruiter = await Recruiter.findById(recruiterId)
-      .populate("userId")
-      .populate("companyId");
-
-    if (!recruiter) {
-      return res.status(404).json({ msg: "Recruteur introuvable." });
-    }
-
-    if (!recruiter.isAdmin) {
-      return res.status(400).json({
-        msg: "Ce recruteur n'est pas administrateur d'entreprise.",
-      });
-    }
-
-    recruiter.isAdmin = false;
-    recruiter.permissions.editCompany = false;
-    recruiter.permissions.manageTeam = false;
-    await recruiter.save();
-
-    await Notification.create({
-      userId: recruiter.userId._id,
-      message: `Vous n'êtes plus administrateur de l'entreprise "${recruiter.companyId.name}".`,
-      type: "info",
-    });
-
-    await logAdminAction(
-      req.user.id,
-      "company_admin_removed",
-      { type: "recruiter", id: recruiter._id },
-      {
-        companyId: recruiter.companyId._id,
-        companyName: recruiter.companyId.name,
-      },
-      req,
-    );
-
-    res.json({
-      msg: `${recruiter.userId.nom} n'est plus administrateur ⚠️`,
-      recruiter,
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const updateCompanyByAdmin = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { name, website, description, industry, location, size, logo } =
-      req.body;
-
-    const company = await Company.findByIdAndUpdate(
-      id,
-      { name, website, description, industry, location, size, logo },
-      { new: true },
-    );
-
-    if (!company) {
-      return res.status(404).json({ msg: "Entreprise introuvable." });
-    }
-
-    await logAdminAction(
-      req.user.id,
-      "company_updated_by_admin",
-      { type: "company", id: company._id },
-      { updates: req.body },
-      req,
-    );
-
-    res.json({ msg: "Entreprise mise à jour ✅", company });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const requestMultipleValidationItems = async (req, res) => {
-  try {
-    const { recruiterId } = req.params;
-    const { requests } = req.body;
-
-    const recruiter = await Recruiter.findById(recruiterId).populate("userId");
-    if (!recruiter) {
-      return res.status(404).json({ msg: "Recruteur introuvable." });
-    }
-
-    requests.forEach((request) => {
-      recruiter.validationRequests.push({
-        type: request.type,
-        message: request.message,
-        requiredDocuments: request.requiredDocuments || 0,
-        requiredFields: request.requiredFields || [],
-        status: "pending",
-      });
-    });
-
-    const hasDocRequest = requests.some((r) => r.type === "document");
-    const hasInfoRequest = requests.some((r) => r.type === "information");
-
-    if (hasDocRequest && hasInfoRequest) {
-      recruiter.status = "pending_info_and_documents";
-    } else if (hasDocRequest) {
-      recruiter.status = "pending_documents";
-    } else if (hasInfoRequest) {
-      recruiter.status = "pending_info";
-    } else {
-      return res.status(400).json({ msg: "Aucune demande valide reçue." });
-    }
-
-    await recruiter.save();
-
-    await Notification.create({
-      userId: recruiter.userId._id,
-      message: `Action requise : Des informations ou documents vous sont demandés.`,
-      type: "alerte",
-    });
-
-    await logAdminAction(
-      req.user.id,
-      "recruiter_multiple_requests",
-      { type: "recruiter", id: recruiter._id },
-      { requestCount: requests.length, newStatus: recruiter.status },
-      req,
-    );
-
-    res.json({
-      msg: `Demandes envoyées. Statut mis à jour vers : ${recruiter.status} ✅`,
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const getAllCompanies = async (req, res) => {
-  try {
-    const { page = 1, limit = 20, search, status } = req.query;
-
-    let query = {};
-
-    if (status) {
-      query.status = status;
-    }
-
-    if (search) {
-      query.$or = [
-        { name: { $regex: search, $options: "i" } },
-        { industry: { $regex: search, $options: "i" } },
-      ];
-    }
-
-    const skip = (page - 1) * limit;
-
-    // Fix N+1: Utiliser aggregation avec $lookup au lieu de boucler
-    const [companies, total] = await Promise.all([
-      Company.aggregate([
-        { $match: query },
-        { $sort: { createdAt: -1 } },
-        { $skip: skip },
-        { $limit: parseInt(limit) },
-        {
-          $lookup: {
-            from: "recruiters",
-            localField: "_id",
-            foreignField: "companyId",
-            as: "recruiters",
-          },
-        },
-        {
-          $addFields: {
-            recruitersCount: { $size: "$recruiters" },
-          },
-        },
-        {
-          $project: {
-            recruiters: 0, // Ne pas renvoyer les détails des recruteurs
-          },
-        },
-      ]),
-      Company.countDocuments(query),
-    ]);
-
-    res.json({
-      data: companies,
-      meta: {
-        total,
-        page: parseInt(page),
-        limit: parseInt(limit),
-        totalPages: Math.ceil(total / limit),
-      },
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const getOfferDetailsAdmin = async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    const offer = await Offer.findById(id)
-      .populate("companyId", "name logo status website location")
-      .populate({
-        path: "recruteurId",
-        select: "userId position status telephone",
-        populate: { path: "userId", select: "nom email" },
-      });
-
-    if (!offer) return res.status(404).json({ msg: "Offre introuvable." });
-
-    res.json(offer);
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-export const updateOfferByAdmin = async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    // Fix - whitelist allowed fields:
-    const allowedFields = [
-      "titre",
-      "description",
-      "requirements",
-      "domaine",
-      "type",
-      "salaryMin",
-      "salaryMax",
-      "experienceLevel",
-      "skills",
-      "wilaya",
-      "visibility",
-    ];
-    const updates = Object.fromEntries(
-      Object.entries(req.body).filter(([k]) => allowedFields.includes(k)),
-    );
-    const offer = await Offer.findByIdAndUpdate(
-      id,
-      { $set: updates },
-      { new: true },
-    );
-
-    if (!offer) return res.status(404).json({ msg: "Offre introuvable" });
-
-    await logAdminAction(
-      req.user.id,
-      "offer_updated_by_admin",
-      { type: "offer", id: offer._id },
-      { updates: req.body },
-      req,
-    );
-
-    res.json({ msg: "Offre modifiée par l'admin ✅", offer });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-export const toggleOfferVisibility = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { actif } = req.body;
-
-    const offer = await Offer.findByIdAndUpdate(
-      id,
-      { actif: actif },
-      { new: true },
-    );
-
-    if (!offer) return res.status(404).json({ msg: "Offre introuvable" });
-
-    await logAdminAction(
-      req.user.id,
-      actif ? "offer_activated_admin" : "offer_deactivated_admin",
-      { type: "offer", id: offer._id },
-      {},
-      req,
-    );
-
-    res.json({
-      msg: `Offre ${actif ? "activée" : "désactivée"} avec succès`,
-      offer,
-    });
-  } catch (err) {
-    res.status(500).json({ msg: err.message });
-  }
-};
-
-export const getCandidateDetailsAdmin = async (req, res) => {
-  const candidate = await Candidate.findById(req.params.id).populate("userId");
-  res.json(candidate);
 };

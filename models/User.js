@@ -76,12 +76,20 @@ const userSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
-// ─── Hash password avant sauvegarde ────────────────────────────────────
+// models/User.js — replace the pre("save") hook
 userSchema.pre("save", async function (next) {
-  if (!this.isModified("motDePasse")) return next();
-  // Si le mot de passe est déjà hashé (commence par $2), on n'y touche pas
-  if (this.motDePasse && this.motDePasse.startsWith("$2")) return next();
-  this.motDePasse = await bcrypt.hash(this.motDePasse, 12);
+  if (this.isModified("motDePasse")) {
+    const alreadyHashed = this.motDePasse && this.motDePasse.startsWith("$2");
+    if (!alreadyHashed) {
+      this.motDePasse = await bcrypt.hash(this.motDePasse, 12);
+    }
+    // A local (non-OAuth) account always has a usable password.
+    // OAuth-created users always pass oauthProviders at creation time,
+    // so they correctly keep hasPassword = false.
+    if (!this.oauthProviders || this.oauthProviders.length === 0) {
+      this.hasPassword = true;
+    }
+  }
   next();
 });
 

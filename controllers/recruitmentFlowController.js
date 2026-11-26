@@ -7,6 +7,8 @@ import Recruiter from "../models/Recruiter.js";
 import User from "../models/User.js";
 import Notification from "../models/Notification.js";
 import AnemOffer from "../models/AnemOffer.js";
+import StatusRequest from "../models/StatusRequest.js";
+
 import {
   mapRecruiterToCandidate,
   PREDEFINED_MESSAGES,
@@ -19,6 +21,7 @@ import {
   emitApplicationUpdate,
   emitNewMessage,
   emitConversationClosed,
+  emitConversationClosedToUser,
   emitConversationUpdate,
   emitUnreadCount,
 } from "../services/socketEvents.js";
@@ -63,6 +66,7 @@ const ACTIVE_CANDIDATE_STATUSES = [
   "en_cours",
   "entretien",
   "retenue",
+  "pending_admin_hire",
 ];
 
 /**
@@ -74,7 +78,9 @@ export const syncNombreCandidatures = async (offerId, session = null) => {
   const query = Application.countDocuments({
     offerId,
     candidateStatus: { $in: ACTIVE_CANDIDATE_STATUSES },
+    deletedByRecruiter: { $ne: true },
   });
+
   if (session) query.session(session);
   const activeCount = await query;
 
@@ -87,7 +93,51 @@ export const syncNombreCandidatures = async (offerId, session = null) => {
   return activeCount;
 };
 
-/* Helper pour pousser un message système + resync unread + socket */
+/**
+ * Prévient le destinataire d'un message système dans sa room personnelle.
+ * Indispensable : sans ça, un utilisateur qui n'a pas la conversation ouverte
+ * ne reçoit RIEN (les messages ne sont émis que dans `conversation:<id>`).
+ */
+const notifyConversationRecipient = async (
+  conversation,
+  lastMsg,
+  toCandidate,
+) => {
+  try {
+    let userId = null;
+    let unread = 0;
+
+    if (toCandidate) {
+      const cand = await Candidate.findById(conversation.candidateId).select(
+        "userId",
+      );
+      userId = cand?.userId;
+      unread = conversation.unreadByCandidate || 0;
+    } else {
+      const rec = await Recruiter.findById(conversation.recruiterId).select(
+        "userId",
+      );
+      userId = rec?.userId;
+      unread = conversation.unreadByRecruiter || 0;
+    }
+    if (!userId) return;
+
+    emitConversationUpdate(userId.toString(), {
+      _id: conversation._id,
+      applicationId: conversation.applicationId,
+      lastMessage: lastMsg,
+      unreadCount: unread,
+      lastMessageAt: conversation.lastMessageAt,
+    });
+    emitUnreadCount(userId.toString(), {
+      conversationId: conversation._id,
+      conversations: unread,
+    });
+  } catch (e) {
+    console.error("notifyConversationRecipient failed:", e.message);
+  }
+};
+
 const pushSystemMessage = async (
   conversation,
   {
@@ -113,6 +163,7 @@ const pushSystemMessage = async (
 
   const lastMsg = conversation.messages[conversation.messages.length - 1];
   emitNewMessage(conversation._id.toString(), lastMsg);
+  await notifyConversationRecipient(conversation, lastMsg, toCandidate);
   return lastMsg;
 };
 
@@ -444,6 +495,8 @@ export const proposeInterview = async (req, res) => {
     emitNewMessage(conversation._id.toString(), lastMsg);
     emitInterviewCardUpdate(conversation._id.toString(), freshInterview);
 
+    await notifyConversationRecipient(conversation, lastMsg, true);
+
     await Notification.create({
       userId: candidate.userId._id,
       message: `Un entretien #${interviewNumber} vous est proposé pour "${application.offerId.titre}"`,
@@ -483,6 +536,10 @@ const emitCardRefresh = async (interviewId, conversationId) => {
 export const acceptInterview = async (req, res) => {
   try {
     const candidate = await Candidate.findOne({ userId: req.user.id });
+    if (!candidate) {
+      return res.status(404).json({ msg: "Profil candidat introuvable" });
+    }
+
     const { interviewId } = req.params;
     const { chosenSlotIndex } = req.body;
 
@@ -516,6 +573,10 @@ export const acceptInterview = async (req, res) => {
     interview.status = "confirmed";
     await interview.save();
 
+    const recruiter = await Recruiter.findById(interview.recruiterId).select(
+      "userId",
+    );
+
     const conversation = await Conversation.findById(interview.conversationId);
     if (conversation) {
       await pushSystemMessage(conversation, {
@@ -527,19 +588,28 @@ export const acceptInterview = async (req, res) => {
       });
     }
 
-    const recruiter = await Recruiter.findById(interview.recruiterId);
-    await Notification.create({
-      userId: recruiter.userId,
-      message: `Le candidat a confirmé l'entretien #${interview.interviewNumber}`,
-      type: "validation",
-    });
+    if (recruiter?.userId) {
+      await Notification.create({
+        userId: recruiter.userId,
+        message: `Le candidat a confirmé l'entretien #${interview.interviewNumber}`,
+        type: "validation",
+        meta: {
+          category: "interview",
+          interviewId: interview._id,
+          conversationId: interview.conversationId,
+          applicationId: interview.applicationId,
+          interviewScheduled: !!interview.scheduledAt,
+        },
+      });
 
-    emitInterviewUpdate(recruiter.userId.toString(), {
-      _id: interview._id,
-      interviewNumber: interview.interviewNumber,
-      status: "confirmed",
-      scheduledAt: interview.scheduledAt,
-    });
+      emitInterviewUpdate(recruiter.userId.toString(), {
+        _id: interview._id,
+        interviewNumber: interview.interviewNumber,
+        status: "confirmed",
+        scheduledAt: interview.scheduledAt,
+      });
+    }
+
     await emitCardRefresh(interview._id, interview.conversationId);
 
     res.json({ msg: "Entretien confirmé", interview });
@@ -551,6 +621,10 @@ export const acceptInterview = async (req, res) => {
 export const proposeAlternativeDate = async (req, res) => {
   try {
     const candidate = await Candidate.findOne({ userId: req.user.id });
+    if (!candidate) {
+      return res.status(404).json({ msg: "Profil candidat introuvable" });
+    }
+
     const { interviewId } = req.params;
     const { newDate, message } = req.body;
 
@@ -584,6 +658,10 @@ export const proposeAlternativeDate = async (req, res) => {
     };
     await interview.save();
 
+    const recruiter = await Recruiter.findById(interview.recruiterId).select(
+      "userId",
+    );
+
     const conversation = await Conversation.findById(interview.conversationId);
     if (conversation) {
       conversation.messages.push({
@@ -600,18 +678,27 @@ export const proposeAlternativeDate = async (req, res) => {
       emitNewMessage(conversation._id.toString(), lastMsg);
     }
 
-    const recruiter = await Recruiter.findById(interview.recruiterId);
-    await Notification.create({
-      userId: recruiter.userId,
-      message: `Le candidat propose une nouvelle date pour l'entretien #${interview.interviewNumber}`,
-      type: "validation",
-    });
+    if (recruiter?.userId) {
+      await Notification.create({
+        userId: recruiter.userId,
+        message: `Le candidat propose une nouvelle date pour l'entretien #${interview.interviewNumber}`,
+        type: "validation",
+        meta: {
+          category: "interview",
+          interviewId: interview._id,
+          conversationId: interview.conversationId,
+          applicationId: interview.applicationId,
+          interviewScheduled: !!interview.scheduledAt,
+        },
+      });
 
-    emitInterviewUpdate(recruiter.userId.toString(), {
-      _id: interview._id,
-      status: "rescheduled_by_candidate",
-      proposedAlternative: interview.proposedAlternative,
-    });
+      emitInterviewUpdate(recruiter.userId.toString(), {
+        _id: interview._id,
+        status: "rescheduled_by_candidate",
+        proposedAlternative: interview.proposedAlternative,
+      });
+    }
+
     await emitCardRefresh(interview._id, interview.conversationId);
 
     res.json({ msg: "Proposition envoyée", interview });
@@ -623,6 +710,10 @@ export const proposeAlternativeDate = async (req, res) => {
 export const declineInterview = async (req, res) => {
   try {
     const candidate = await Candidate.findOne({ userId: req.user.id });
+    if (!candidate) {
+      return res.status(404).json({ msg: "Profil candidat introuvable" });
+    }
+
     const { interviewId } = req.params;
     const { reason } = req.body;
 
@@ -644,6 +735,10 @@ export const declineInterview = async (req, res) => {
     interview.cancelledAt = new Date();
     await interview.save();
 
+    const recruiter = await Recruiter.findById(interview.recruiterId).select(
+      "userId",
+    );
+
     const conversation = await Conversation.findById(interview.conversationId);
     if (conversation) {
       conversation.activeInterviewIds = conversation.activeInterviewIds.filter(
@@ -658,17 +753,26 @@ export const declineInterview = async (req, res) => {
       });
     }
 
-    const recruiter = await Recruiter.findById(interview.recruiterId);
-    await Notification.create({
-      userId: recruiter.userId,
-      message: `Le candidat a décliné l'entretien #${interview.interviewNumber}`,
-      type: "info",
-    });
+    if (recruiter?.userId) {
+      await Notification.create({
+        userId: recruiter.userId,
+        message: `Le candidat a décliné l'entretien #${interview.interviewNumber}`,
+        type: "info",
+        meta: {
+          category: "interview",
+          interviewId: interview._id,
+          conversationId: interview.conversationId,
+          applicationId: interview.applicationId,
+          interviewScheduled: !!interview.scheduledAt,
+        },
+      });
 
-    emitInterviewUpdate(recruiter.userId.toString(), {
-      _id: interview._id,
-      status: "cancelled_by_candidate",
-    });
+      emitInterviewUpdate(recruiter.userId.toString(), {
+        _id: interview._id,
+        status: "cancelled_by_candidate",
+      });
+    }
+
     await emitCardRefresh(interview._id, interview.conversationId);
 
     res.json({ msg: "Entretien décliné", interview });
@@ -759,6 +863,10 @@ export const cancelInterviewByRecruiter = async (req, res) => {
 export const cancelInterviewByCandidate = async (req, res) => {
   try {
     const candidate = await Candidate.findOne({ userId: req.user.id });
+    if (!candidate) {
+      return res.status(404).json({ msg: "Profil candidat introuvable" });
+    }
+
     const { interviewId } = req.params;
     const { reason } = req.body;
 
@@ -786,6 +894,10 @@ export const cancelInterviewByCandidate = async (req, res) => {
     interview.cancelledAt = new Date();
     await interview.save();
 
+    const recruiter = await Recruiter.findById(interview.recruiterId).select(
+      "userId",
+    );
+
     const conversation = await Conversation.findById(interview.conversationId);
     if (conversation) {
       conversation.activeInterviewIds = conversation.activeInterviewIds.filter(
@@ -800,17 +912,26 @@ export const cancelInterviewByCandidate = async (req, res) => {
       });
     }
 
-    const recruiter = await Recruiter.findById(interview.recruiterId);
-    await Notification.create({
-      userId: recruiter.userId,
-      message: `Le candidat a annulé l'entretien #${interview.interviewNumber}`,
-      type: "info",
-    });
+    if (recruiter?.userId) {
+      await Notification.create({
+        userId: recruiter.userId,
+        message: `Le candidat a annulé l'entretien #${interview.interviewNumber}`,
+        type: "info",
+        meta: {
+          category: "interview",
+          interviewId: interview._id,
+          conversationId: interview.conversationId,
+          applicationId: interview.applicationId,
+          interviewScheduled: !!interview.scheduledAt,
+        },
+      });
 
-    emitInterviewUpdate(recruiter.userId.toString(), {
-      _id: interview._id,
-      status: "cancelled_by_candidate",
-    });
+      emitInterviewUpdate(recruiter.userId.toString(), {
+        _id: interview._id,
+        status: "cancelled_by_candidate",
+      });
+    }
+
     await emitCardRefresh(interview._id, interview.conversationId);
 
     res.json({ msg: "Entretien annulé", interview });
@@ -1149,6 +1270,12 @@ export const submitInterviewFeedback = async (req, res) => {
             closedBy: "recruiter",
             reason: "application_rejected",
           });
+          emitConversationClosedToUser(candidate.userId, {
+            conversationId: conversation._id.toString(),
+            isClosed: true,
+            closedBy: "recruiter",
+            reason: "application_rejected",
+          });
         }
 
         await Notification.create({
@@ -1172,6 +1299,49 @@ export const submitInterviewFeedback = async (req, res) => {
         break;
       }
       case "hire": {
+        // Mêmes garde-fous que proposeHire : on n'envoie jamais une
+        // proposition qui sera rejetée à l'acceptation.
+        if (candidate.isWorking) {
+          application.recruiterStatus = "shortlisted";
+          application.candidateStatus = mapRecruiterToCandidate("shortlisted");
+          pushStatusHistory(
+            application,
+            "shortlisted",
+            application.candidateStatus,
+            req.user.id,
+            "Décision « embaucher » impossible : candidat déjà employé — mis en shortlist",
+          );
+          await application.save();
+          await emitCardRefresh(interview._id, interview.conversationId);
+          return res.status(409).json({
+            msg: "Ce candidat est actuellement employé. Il doit régulariser sa situation avant de recevoir une proposition d'embauche. Il a été placé en shortlist.",
+            code: "CANDIDATE_WORKING",
+            interview,
+          });
+        }
+
+        const blockingRequest = await StatusRequest.findOne({
+          candidateId: candidate._id,
+          status: { $in: ["pending", "awaiting_recruiter"] },
+        });
+        if (blockingRequest) {
+          application.recruiterStatus = "shortlisted";
+          application.candidateStatus = mapRecruiterToCandidate("shortlisted");
+          pushStatusHistory(
+            application,
+            "shortlisted",
+            application.candidateStatus,
+            req.user.id,
+            "Décision « embaucher » différée : demande de statut en cours",
+          );
+          await application.save();
+          await emitCardRefresh(interview._id, interview.conversationId);
+          return res.status(409).json({
+            msg: "Une demande de changement de statut est en cours pour ce candidat. Réessayez après sa résolution. Il a été placé en shortlist.",
+            code: "ACTIVE_REQUEST_EXISTS",
+            interview,
+          });
+        }
         application.recruiterStatus = "retenue";
         application.candidateStatus = "retenue";
         application.hireOfferedAt = new Date();
@@ -1241,6 +1411,23 @@ export const proposeHire = async (req, res) => {
     const candidate = await Candidate.findById(
       application.candidateId,
     ).populate("userId", "nom");
+    if (candidate.isWorking) {
+      return res.status(400).json({
+        msg: "Ce candidat est actuellement employé. Il doit régulariser sa situation avant de pouvoir être embauché.",
+        code: "CANDIDATE_WORKING",
+      });
+    }
+
+    const activeStatusRequest = await StatusRequest.findOne({
+      candidateId: candidate._id,
+      status: { $in: ["pending", "awaiting_recruiter"] },
+    });
+    if (activeStatusRequest) {
+      return res.status(409).json({
+        msg: "Une demande de changement de statut est en cours pour ce candidat. Réessayez après sa résolution.",
+        code: "ACTIVE_REQUEST_EXISTS",
+      });
+    }
 
     const allowedStatuses = [
       "shortlisted",
@@ -1248,6 +1435,7 @@ export const proposeHire = async (req, res) => {
       "pending_feedback",
       "en_discussion",
       "preselection",
+      "offer_declined",
     ];
     if (!allowedStatuses.includes(application.recruiterStatus)) {
       return res.status(400).json({
@@ -1313,6 +1501,12 @@ export const cancelHireOffer = async (req, res) => {
       recruiter._id,
     );
 
+    if (application.recruiterStatus === "pending_admin_hire") {
+      return res.status(400).json({
+        msg: "Le candidat a déjà accepté et l'embauche est en cours de validation par l'administration. Vous ne pouvez plus l'annuler.",
+        code: "HIRE_PENDING_ADMIN",
+      });
+    }
     if (application.recruiterStatus !== "retenue") {
       return res
         .status(400)
@@ -1347,6 +1541,10 @@ export const cancelHireOffer = async (req, res) => {
       userId: candidate.userId,
       message: "La proposition d'embauche a été annulée par le recruteur.",
       type: "info",
+      meta: {
+        category: "application",
+        applicationId: application._id,
+      },
     });
     emitApplicationUpdate(candidate.userId.toString(), {
       _id: application._id,
@@ -1363,79 +1561,227 @@ export const cancelHireOffer = async (req, res) => {
 export const acceptHire = async (req, res) => {
   try {
     const candidate = await Candidate.findOne({ userId: req.user.id });
+    if (!candidate)
+      return res.status(404).json({ msg: "Profil candidat introuvable" });
+
     const { applicationId } = req.params;
 
     const application = await Application.findOne({
       _id: applicationId,
       candidateId: candidate._id,
-      recruiterStatus: "retenue",
-      candidateStatus: "retenue",
     }).populate("offerId");
 
     if (!application) {
-      return res
-        .status(404)
-        .json({ msg: "Proposition d'embauche introuvable" });
+      return res.status(404).json({ msg: "Candidature introuvable" });
     }
 
-    application.recruiterStatus = "embauche";
-    application.candidateStatus = "embauchee";
+    // Déjà accepté : on renvoie l'état réel au lieu d'une erreur (évite la boucle UI)
+    if (application.candidateStatus === "pending_admin_hire") {
+      return res.json({
+        msg: "Votre acceptation est déjà enregistrée. L'administration doit valider l'embauche auprès de l'ANEM.",
+        application,
+        pendingAdmin: true,
+        alreadyAccepted: true,
+      });
+    }
+    if (application.candidateStatus === "embauchee") {
+      return res.json({
+        msg: "Cette embauche est déjà confirmée.",
+        application,
+        alreadyHired: true,
+      });
+    }
+    if (
+      application.candidateStatus !== "retenue" ||
+      application.recruiterStatus !== "retenue"
+    ) {
+      return res.status(400).json({
+        msg: "Cette proposition d'embauche n'est plus active.",
+        code: "HIRE_OFFER_INACTIVE",
+        currentStatus: application.candidateStatus,
+      });
+    }
+
+    if (candidate.isWorking) {
+      return res.status(400).json({
+        msg: `Vous êtes actuellement enregistré(e) comme employé(e)${
+          candidate.employment?.companyNameSnapshot
+            ? ` chez ${candidate.employment.companyNameSnapshot}`
+            : ""
+        }. Demandez d'abord un arrêt de travail depuis « Paramètres → Mon statut professionnel » avant d'accepter une nouvelle embauche.`,
+        code: "ALREADY_WORKING",
+      });
+    }
+
+    // Conflit avec une autre demande de changement de statut
+    const existingRequest = await StatusRequest.findOne({
+      candidateId: candidate._id,
+      status: { $in: ["pending", "awaiting_recruiter"] },
+    });
+
+    if (existingRequest) {
+      // Même embauche déjà soumise : on resynchronise et on sort proprement.
+      if (
+        existingRequest.type === "hire" &&
+        existingRequest.applicationId?.toString() === application._id.toString()
+      ) {
+        application.candidateStatus = "pending_admin_hire";
+        application.recruiterStatus = "pending_admin_hire";
+        if (!application.hireAcceptedAt)
+          application.hireAcceptedAt = new Date();
+        await application.save();
+        return res.json({
+          msg: "Votre acceptation est déjà enregistrée. L'administration doit valider l'embauche.",
+          application,
+          statusRequestId: existingRequest._id,
+          pendingAdmin: true,
+          alreadyAccepted: true,
+        });
+      }
+
+      // Une simple demande de statut de recherche est remplacée par l'embauche.
+      if (existingRequest.type === "candidate_recherche_actif") {
+        existingRequest.status = "cancelled";
+        existingRequest.resolvedAt = new Date();
+        existingRequest.rejectionReason =
+          "Remplacée par une acceptation de proposition d'embauche.";
+        existingRequest.addAuditEntry("superseded_by_hire", req.user.id, {
+          applicationId: application._id,
+        });
+        await existingRequest.save();
+        try {
+          const { emitStatusRequestAdminUpdate } =
+            await import("../services/statusSocketEvents.js");
+          emitStatusRequestAdminUpdate({
+            _id: existingRequest._id,
+            status: "cancelled",
+          });
+        } catch (_) {}
+      } else {
+        return res.status(409).json({
+          msg: `Une demande « ${existingRequest.type} » est en cours de traitement. Attendez sa résolution avant d'accepter cette embauche.`,
+          code: "ACTIVE_REQUEST_EXISTS",
+          requestType: existingRequest.type,
+        });
+      }
+    }
+
+    const offer = application.offerId;
+
+    application.candidateStatus = "pending_admin_hire";
+    application.recruiterStatus = "pending_admin_hire";
     application.hireAcceptedAt = new Date();
-    application.dateDecision = new Date();
     pushStatusHistory(
       application,
-      "embauche",
-      "embauchee",
+      "pending_admin_hire",
+      "pending_admin_hire",
       req.user.id,
-      "Embauche acceptée",
+      "Embauche acceptée — en attente de validation administrative",
     );
     await application.save();
-    await syncNombreCandidatures(application.offerId._id);
+
+    let statusRequest;
+    try {
+      statusRequest = new StatusRequest({
+        type: "hire",
+        origin: "candidate",
+        candidateId: candidate._id,
+        userId: req.user.id,
+        recruiterId: offer.recruteurId,
+        companyId: offer.companyId,
+        applicationId: application._id,
+        offerId: offer._id,
+        requestedChange: {
+          isWorking: true,
+          rechercheActif: false,
+          companyId: offer.companyId,
+          hiredByRecruiterId: offer.recruteurId,
+        },
+        reason: "Le candidat a accepté la proposition d'embauche.",
+        status: "pending",
+      });
+      statusRequest.addAuditEntry("created", req.user.id, {
+        applicationId: application._id,
+      });
+      await statusRequest.save();
+    } catch (e) {
+      // rollback pour ne pas laisser la candidature dans un état incohérent
+      application.candidateStatus = "retenue";
+      application.recruiterStatus = "retenue";
+      application.hireAcceptedAt = undefined;
+      await application.save();
+      return res.status(409).json({
+        msg: "Une demande de changement de statut est déjà en cours. Réessayez dans un instant.",
+        code: "ACTIVE_REQUEST_EXISTS",
+      });
+    }
 
     const conversation = await Conversation.findOne({ applicationId });
     if (conversation) {
       await pushSystemMessage(conversation, {
         senderId: req.user.id,
-        content: `🎉 Le candidat a accepté l'embauche pour "${application.offerId.titre}" !`,
-        messageType: "hire_response",
+        content:
+          "✅ Le candidat a accepté la proposition d'embauche. La validation administrative (ANEM) est en cours.",
+        messageType: "hire_pending_admin",
+        metadata: { applicationId: application._id },
         toCandidate: false,
       });
     }
 
-    const offer = application.offerId;
     const recruiter = await Recruiter.findById(offer.recruteurId);
-    await Notification.create({
-      userId: recruiter.userId,
-      message: `Le candidat a accepté l'embauche pour "${offer.titre}" !`,
-      type: "validation",
-    });
-
-    let quotaInfo = null;
-    if (offer.hiresNeeded) {
-      const hiredCount = await Application.countDocuments({
-        offerId: offer._id,
-        recruiterStatus: "embauche",
+    if (recruiter?.userId) {
+      await Notification.create({
+        userId: recruiter.userId,
+        message: `Le candidat a accepté votre proposition pour "${offer.titre}". En attente de validation par l'administration (ANEM).`,
+        type: "validation",
+        meta: {
+          category: "employment",
+          applicationId: application._id,
+          conversationId: conversation?._id,
+        },
       });
-      if (hiredCount >= offer.hiresNeeded) {
-        quotaInfo = {
-          quotaReached: true,
-          hiredCount,
-          hiresNeeded: offer.hiresNeeded,
-          message: `Vous avez atteint votre quota de recrutement (${hiredCount}/${offer.hiresNeeded}). Voulez-vous clôturer l'offre ?`,
-        };
-      }
+      emitApplicationUpdate(recruiter.userId.toString(), {
+        _id: application._id,
+        recruiterStatus: "pending_admin_hire",
+        offerTitle: offer.titre,
+      });
     }
 
-    emitApplicationUpdate(recruiter.userId.toString(), {
+    const admins = await User.find({ role: "admin" }).select("_id");
+    await Promise.all(
+      admins.map((a) =>
+        Notification.create({
+          userId: a._id,
+          message: `Nouvelle demande d'embauche à valider pour "${offer.titre}".`,
+          type: "info",
+          meta: { category: "status_request" },
+        }),
+      ),
+    );
+
+    try {
+      const { emitStatusRequestNew } =
+        await import("../services/statusSocketEvents.js");
+      emitStatusRequestNew({
+        _id: statusRequest._id,
+        type: "hire",
+        status: "pending",
+        offerTitle: offer.titre,
+      });
+    } catch (_) {}
+
+    // Le candidat doit voir sa carte basculer immédiatement
+    emitApplicationUpdate(candidate.userId.toString(), {
       _id: application._id,
-      recruiterStatus: "embauche",
+      candidateStatus: "pending_admin_hire",
       offerTitle: offer.titre,
     });
 
     res.json({
-      msg: "Embauche acceptée ! Félicitations !",
+      msg: "Votre acceptation a été enregistrée. L'administration doit maintenant valider l'embauche auprès de l'ANEM.",
       application,
-      quotaInfo,
+      statusRequestId: statusRequest._id,
+      pendingAdmin: true,
     });
   } catch (err) {
     res.status(500).json({ msg: err.message });
@@ -1490,6 +1836,10 @@ export const declineHire = async (req, res) => {
       userId: recruiter.userId,
       message: `Le candidat a décliné l'embauche pour "${offer.titre}"`,
       type: "info",
+      meta: {
+        category: "application",
+        applicationId: application._id,
+      },
     });
     emitApplicationUpdate(recruiter.userId.toString(), {
       _id: application._id,
@@ -1659,6 +2009,7 @@ export const withdrawAllOtherApplications = async (req, res) => {
           userId: recruiter.userId,
           message: `Le candidat a retiré sa candidature pour "${t.offerTitle}" (embauché ailleurs)`,
           type: "info",
+          meta: { category: "application" },
         });
         if (t.conversationId) {
           emitConversationClosed(t.conversationId.toString(), {
@@ -1714,8 +2065,11 @@ export const closeOffer = async (req, res) => {
       if (anemOffer) {
         const cancelableStatuses = [
           "pending_review",
+          "content_approved",
+          "changes_requested",
           "depositing",
           "in_cooldown",
+          "failed",
         ];
         if (cancelableStatuses.includes(anemOffer.status)) {
           anemOffer.status = "deleted_by_recruiter";
@@ -1726,6 +2080,18 @@ export const closeOffer = async (req, res) => {
           await anemOffer.save({ session });
         }
       }
+      // Cancel any pending hire request tied to this offer
+      await StatusRequest.updateMany(
+        { offerId: offer._id, type: "hire", status: "pending" },
+        {
+          $set: {
+            status: "cancelled",
+            resolvedAt: new Date(),
+            rejectionReason: "Offre clôturée par le recruteur",
+          },
+        },
+        { session },
+      );
 
       if (autoReject) {
         const activeApplications = await Application.find({
@@ -1821,6 +2187,10 @@ export const closeOffer = async (req, res) => {
           userId: t.userId,
           message: `Le poste "${t.offerTitle}" a été pourvu. Votre candidature n'a pas été retenue.`,
           type: "info",
+          meta: {
+            category: "application",
+            applicationId: t.applicationId,
+          },
         });
         if (t.conversationId) {
           emitConversationClosed(t.conversationId.toString(), {
@@ -1864,7 +2234,9 @@ export const getMyHires = async (req, res) => {
     const hiredApplications = await Application.find({
       offerId: { $in: myOfferIds },
       recruiterStatus: "embauche",
+      deletedByRecruiter: { $ne: true },
     })
+
       .populate({
         path: "candidateId",
         select: "profilePicture userId telephone",
@@ -1893,16 +2265,16 @@ export const getMyHires = async (req, res) => {
   }
 };
 
-/**
- * removeHire — retrait complet et propre d'une embauche.
- * Ferme la conversation avec message système, resync compteur, socket,
- * annule les interviews résiduels. Retrait DÉFINITIF (pas de ré-embauche).
- */
+/** Fire an employee → creates an admin StatusRequest (nothing changes immediately). */
 export const removeHire = async (req, res) => {
   try {
     const recruiter = await getRecruiterProfile(req.user.id);
     const { applicationId } = req.params;
     const { reason } = req.body;
+
+    if (!reason || reason.trim().length === 0) {
+      return res.status(400).json({ msg: "Un motif est obligatoire." });
+    }
 
     const application = await findOrFailApplication(
       applicationId,
@@ -1910,85 +2282,97 @@ export const removeHire = async (req, res) => {
     );
 
     if (application.recruiterStatus !== "embauche") {
-      return res.status(400).json({ msg: "Ce candidat n'est pas embauché" });
+      return res.status(400).json({ msg: "Ce candidat n'est pas embauché." });
     }
 
-    application.recruiterStatus = "refusee";
-    application.candidateStatus = "non_retenue";
-    application.dateDecision = new Date();
-    if (reason) application.rejectionMessage = reason;
-    pushStatusHistory(
-      application,
-      "refusee",
-      "non_retenue",
-      req.user.id,
-      `Embauche retirée: ${reason || "sans raison"}`,
-    );
-    await application.save();
+    const candidate = await Candidate.findById(
+      application.candidateId,
+    ).populate("userId", "nom");
+    if (!candidate) {
+      return res.status(404).json({ msg: "Candidat introuvable." });
+    }
 
-    // Resync compteur actif
-    await syncNombreCandidatures(application.offerId._id);
-
-    // Annuler d'éventuels interviews encore actifs
-    await Interview.updateMany(
-      {
-        applicationId: application._id,
-        status: {
-          $in: [
-            "proposed",
-            "confirmed",
-            "rescheduled_by_candidate",
-            "rescheduled_by_recruiter",
-            "pending_feedback",
-          ],
-        },
-      },
-      {
-        status: "cancelled_by_recruiter",
-        cancellationReason: "Embauche retirée",
-        cancelledBy: "recruiter",
-        cancelledAt: new Date(),
-      },
-    );
-
-    // Message système + fermeture conversation
-    const candidate = await Candidate.findById(application.candidateId);
-    const conversation = await Conversation.findOne({ applicationId });
-    if (conversation) {
-      conversation.messages.push({
-        senderId: req.user.id,
-        senderType: "system",
-        content: `Votre embauche pour "${application.offerId.titre}" a été annulée par le recruteur.${reason ? ` Raison: ${reason}` : ""}`,
-        messageType: "closure",
-      });
-      conversation.isClosed = true;
-      conversation.closedReason = "application_closed";
-      conversation.unreadByCandidate += 1;
-      conversation.lastMessageAt = new Date();
-      await conversation.save();
-
-      const lastMsg = conversation.messages[conversation.messages.length - 1];
-      emitNewMessage(conversation._id.toString(), lastMsg);
-      emitConversationClosed(conversation._id.toString(), {
-        isClosed: true,
-        closedBy: "recruiter",
-        reason: "hire_removed",
+    if (!candidate.isWorking) {
+      return res.status(400).json({
+        msg: "Ce candidat n'est plus enregistré comme employé.",
+        code: "NOT_WORKING",
       });
     }
+
+    const existing = await StatusRequest.findOne({
+      candidateId: candidate._id,
+      status: { $in: ["pending", "awaiting_recruiter"] },
+    });
+
+    if (existing) {
+      if (
+        existing.type === "resignation" &&
+        existing.status === "awaiting_recruiter"
+      ) {
+        existing.status = "cancelled";
+        existing.resolvedAt = new Date();
+        existing.addAuditEntry("superseded_by_fire", req.user.id, {});
+        await existing.save();
+      } else {
+        return res.status(409).json({
+          msg: "Une demande de changement de statut est déjà en cours pour ce candidat.",
+          code: "ACTIVE_REQUEST_EXISTS",
+          requestType: existing.type,
+        });
+      }
+    }
+
+    const statusRequest = new StatusRequest({
+      type: "fire",
+      origin: "recruiter",
+      candidateId: candidate._id,
+      userId: candidate.userId._id,
+      recruiterId: recruiter._id,
+      companyId: recruiter.companyId?._id || recruiter.companyId,
+      applicationId: application._id,
+      offerId: application.offerId?._id || application.offerId,
+      requestedChange: { isWorking: false, rechercheActif: true },
+      reason: reason.trim(),
+      status: "pending",
+    });
+    statusRequest.addAuditEntry("created", req.user.id, {});
+    await statusRequest.save();
 
     await Notification.create({
-      userId: candidate.userId,
-      message: `Votre embauche pour "${application.offerId.titre}" a été annulée par le recruteur.`,
+      userId: candidate.userId._id,
+      message:
+        "Votre employeur a lancé une procédure de fin de contrat. L'administration va traiter la demande.",
       type: "alerte",
+      meta: { category: "status_request" },
     });
 
-    emitApplicationUpdate(candidate.userId.toString(), {
-      _id: application._id,
-      candidateStatus: "non_retenue",
-      offerTitle: application.offerId.titre,
-    });
+    const admins = await User.find({ role: "admin" }).select("_id");
+    await Promise.all(
+      admins.map((a) =>
+        Notification.create({
+          userId: a._id,
+          message: `Demande de fin de contrat à traiter (${candidate.userId.nom}).`,
+          type: "info",
+          meta: { category: "status_request" },
+        }),
+      ),
+    );
 
-    res.json({ msg: "Embauche retirée", application });
+    try {
+      const { emitStatusRequestNew } =
+        await import("../services/statusSocketEvents.js");
+      emitStatusRequestNew({
+        _id: statusRequest._id,
+        type: "fire",
+        status: "pending",
+        candidateName: candidate.userId.nom,
+      });
+    } catch (_) {}
+
+    res.json({
+      msg: "Demande de fin de contrat transmise à l'administration. Rien ne change tant qu'elle n'est pas validée.",
+      statusRequestId: statusRequest._id,
+    });
   } catch (err) {
     if (err.status) return res.status(err.status).json({ msg: err.msg });
     res.status(500).json({ msg: err.message });
@@ -2026,6 +2410,11 @@ export const triggerPendingFeedback = async () => {
           userId: recruiter.userId,
           message: `Action requise : donnez votre feedback sur l'entretien #${interview.interviewNumber}`,
           type: "alerte",
+          meta: {
+            category: "interview",
+            interviewId: interview._id,
+            applicationId: interview.applicationId,
+          },
         });
       }
       updatedCount++;
@@ -2059,6 +2448,10 @@ export const sendInterviewReminders = async () => {
         userId: interview.candidateId.userId,
         message: `Rappel : vous avez un entretien demain`,
         type: "info",
+        meta: {
+          category: "interview",
+          interviewId: interview._id,
+        },
       });
     }
     if (interview.recruiterId?.userId) {
@@ -2066,6 +2459,10 @@ export const sendInterviewReminders = async () => {
         userId: interview.recruiterId.userId,
         message: `Rappel : vous avez un entretien demain`,
         type: "info",
+        meta: {
+          category: "interview",
+          interviewId: interview._id,
+        },
       });
     }
     interview.reminderSentToCandidate = true;
@@ -2105,4 +2502,196 @@ export const deleteOrphanedConversation = async (req, res) => {
     if (err.status) return res.status(err.status).json({ msg: err.msg });
     res.status(500).json({ msg: err.message });
   }
+};
+/* ============================================================
+   RECRUITER — DELETE APPLICATION FROM HISTORY (hard cascade)
+   ============================================================ */
+
+export const deleteApplicationFromHistory = async (req, res) => {
+  try {
+    const recruiter = await getRecruiterProfile(req.user.id);
+    const { applicationId } = req.params;
+
+    const application = await findOrFailApplication(
+      applicationId,
+      recruiter._id,
+    );
+
+    const deletableStatuses = [
+      "refusee",
+      "retiree_par_candidat",
+      "annulee_par_candidat",
+      "offer_declined",
+      "embauche",
+    ];
+
+    if (!deletableStatuses.includes(application.recruiterStatus)) {
+      return res.status(400).json({
+        msg: "Seules les candidatures clôturées peuvent être supprimées de l'historique.",
+        code: "APPLICATION_ACTIVE",
+        currentStatus: application.recruiterStatus,
+      });
+    }
+
+    if (application.recruiterStatus === "embauche") {
+      const candidateDoc = await Candidate.findById(
+        application.candidateId,
+      ).select("isWorking employment");
+      const companyId = recruiter.companyId?._id || recruiter.companyId;
+      if (
+        candidateDoc?.isWorking &&
+        candidateDoc.employment?.companyId?.toString() === companyId?.toString()
+      ) {
+        return res.status(400).json({
+          msg: "Ce candidat est toujours employé par votre entreprise. Terminez d'abord son contrat.",
+          code: "STILL_EMPLOYED",
+        });
+      }
+    }
+
+    const activeRequest = await StatusRequest.findOne({
+      applicationId: application._id,
+      status: { $in: ["pending", "awaiting_recruiter"] },
+    });
+    if (activeRequest) {
+      return res.status(409).json({
+        msg: "Une demande liée à cette candidature est en cours de traitement.",
+        code: "ACTIVE_REQUEST_EXISTS",
+      });
+    }
+
+    // Cascade: interviews + conversation
+    const conversation = await Conversation.findOne({
+      applicationId: application._id,
+    });
+
+    await Interview.deleteMany({ applicationId: application._id });
+    if (conversation) {
+      await Conversation.deleteOne({ _id: conversation._id });
+    }
+
+    application.deletedByRecruiter = true;
+    application.deletedByRecruiterAt = new Date();
+    application.statusHistory.push({
+      candidateStatus: application.candidateStatus,
+      recruiterStatus: application.recruiterStatus,
+      changedBy: req.user.id,
+      changedAt: new Date(),
+      note: "Candidature supprimée de l'historique par le recruteur",
+    });
+    await application.save();
+
+    await syncNombreCandidatures(
+      application.offerId?._id || application.offerId,
+    );
+
+    const candidate = await Candidate.findById(application.candidateId).select(
+      "userId",
+    );
+    if (candidate?.userId) {
+      await Notification.create({
+        userId: candidate.userId,
+        message: `Le recruteur a supprimé la candidature pour "${application.offerId?.titre || "une offre"}" de son historique. La conversation et les entretiens associés ont été supprimés.`,
+        type: "info",
+        meta: { category: "application", applicationId: application._id },
+      });
+    }
+
+    try {
+      const { logAdminAction } = await import("../models/AdminLog.js");
+      // recruiter action, not admin — skipped intentionally
+    } catch (_) {}
+
+    res.json({
+      msg: "Candidature supprimée de votre historique. Conversation et entretiens supprimés.",
+    });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ msg: err.msg });
+    res.status(500).json({ msg: err.message });
+  }
+};
+/* ═══════════════════════════════════════════════
+   Message automatique de fin d'entretien
+   ═══════════════════════════════════════════════ */
+
+export const postFinishedInterviewMessages = async () => {
+  const now = new Date();
+
+  const interviews = await Interview.find({
+    status: { $in: ["confirmed", "pending_feedback"] },
+    finishedMessageSentAt: { $exists: false },
+  }).limit(200);
+
+  let sent = 0;
+
+  for (const interview of interviews) {
+    const end = interview.getEndTime();
+    if (!end || end > now) continue;
+
+    const [recruiter, candidate] = await Promise.all([
+      Recruiter.findById(interview.recruiterId).select("userId"),
+      Candidate.findById(interview.candidateId).select("userId"),
+    ]);
+    const senderId = recruiter?.userId || candidate?.userId;
+
+    const conversation = interview.conversationId
+      ? await Conversation.findById(interview.conversationId)
+      : null;
+
+    if (conversation && senderId) {
+      conversation.messages.push({
+        senderId,
+        senderType: "system",
+        content: `⏱️ L'entretien #${interview.interviewNumber} est fini.`,
+        messageType: "system",
+        metadata: {
+          interviewId: interview._id,
+          interviewNumber: interview.interviewNumber,
+        },
+      });
+      conversation.unreadByCandidate += 1;
+      conversation.unreadByRecruiter += 1;
+      conversation.lastMessageAt = new Date();
+      await conversation.save();
+
+      const lastMsg = conversation.messages[conversation.messages.length - 1];
+      emitNewMessage(conversation._id.toString(), lastMsg);
+      await notifyConversationRecipient(conversation, lastMsg, true);
+      await notifyConversationRecipient(conversation, lastMsg, false);
+    }
+
+    if (candidate?.userId) {
+      await Notification.create({
+        userId: candidate.userId,
+        message: `L'entretien #${interview.interviewNumber} est fini.`,
+        type: "info",
+        meta: {
+          category: "interview",
+          interviewId: interview._id,
+          conversationId: interview.conversationId,
+          applicationId: interview.applicationId,
+          interviewScheduled: !!interview.scheduledAt,
+        },
+      });
+    }
+    if (recruiter?.userId) {
+      await Notification.create({
+        userId: recruiter.userId,
+        message: `L'entretien #${interview.interviewNumber} est fini. Pensez à renseigner votre feedback.`,
+        type: "info",
+        meta: {
+          category: "interview",
+          interviewId: interview._id,
+          conversationId: interview.conversationId,
+          applicationId: interview.applicationId,
+        },
+      });
+    }
+
+    interview.finishedMessageSentAt = new Date();
+    await interview.save();
+    sent++;
+  }
+
+  return sent;
 };

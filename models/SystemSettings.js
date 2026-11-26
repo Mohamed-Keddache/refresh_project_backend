@@ -139,6 +139,44 @@ systemSettingsSchema.statics.initializeDefaults = async function () {
       description: "Nombre maximum de CV par candidat",
       category: "candidates",
     },
+    {
+      key: "candidate_min_age",
+      value: 19,
+      description: "Âge minimum requis pour créer un compte candidat",
+      category: "candidates",
+    },
+    {
+      key: "candidate_senior_threshold_age",
+      value: 50,
+      description:
+        "Âge à partir duquel la permission spéciale remplace l'inscription ANEM",
+      category: "candidates",
+    },
+    {
+      key: "candidate_blocked_age",
+      value: 100,
+      description: "Âge à partir duquel le candidat ne peut plus postuler",
+      category: "candidates",
+    },
+    {
+      key: "candidate_min_age",
+      value: 19,
+      description: "Âge minimum requis pour créer un compte candidat",
+      category: "candidates",
+    },
+    {
+      key: "candidate_senior_threshold_age",
+      value: 50,
+      description:
+        "Âge à partir duquel la permission spéciale remplace l'inscription ANEM",
+      category: "candidates",
+    },
+    {
+      key: "candidate_blocked_age",
+      value: 100,
+      description: "Âge à partir duquel le candidat ne peut plus postuler",
+      category: "candidates",
+    },
 
     // Skill system settings
     {

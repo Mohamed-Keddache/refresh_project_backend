@@ -17,6 +17,14 @@ import {
   deleteMultipleFromCloudinary,
 } from "../config/cloudinary.js";
 import { calculateProfileCompletion } from "../utils/profileCompletion.js";
+import {
+  resolveCandidateEligibility,
+  getFullEligibility,
+  computeAge,
+  getMinAgeReachedAt,
+  REASON_MESSAGES,
+} from "../utils/candidateEligibility.js";
+import StatusRequest from "../models/StatusRequest.js";
 
 import {
   addSkillToCandidate as addSkill,
@@ -31,7 +39,8 @@ export const getProfile = async (req, res) => {
   try {
     const candidate = await Candidate.findOne({ userId: req.user.id })
       .populate("userId", "nom email emailVerified")
-      .populate("skills.officialSkillId", "name category");
+      .populate("skills.officialSkillId", "name category")
+      .populate("employment.companyId", "name logo");
 
     if (!candidate) {
       return res.status(404).json({ msg: "Profil introuvable." });
@@ -40,17 +49,60 @@ export const getProfile = async (req, res) => {
     const user = await User.findById(req.user.id);
     const completion = calculateProfileCompletion(candidate, user);
 
+    const resolved = await resolveCandidateEligibility(candidate);
+    if (resolved.mutated) await candidate.save();
+
+    const eligibility = await getFullEligibility(candidate, user, completion);
+
     res.json({
       profil: candidate,
       completion,
       emailVerified: user.emailVerified,
+
+      age: resolved.age ? Math.floor(resolved.age) : null,
+      ageStatus: candidate.ageStatus,
+      ageSettings: resolved.settings,
+      dateOfBirthLocked: !!candidate.dateOfBirthLocked,
+
+      rechercheActif: candidate.rechercheActif,
+      isWorking: candidate.isWorking,
+      employment: candidate.isWorking
+        ? {
+            companyName:
+              candidate.employment?.companyId?.name ||
+              candidate.employment?.companyNameSnapshot,
+            companyLogo: candidate.employment?.companyId?.logo || null,
+            recruiterName:
+              candidate.employment?.hiredByRecruiterNameSnapshot || null,
+            hiredAt: candidate.employment?.hiredAt || null,
+          }
+        : null,
+
+      eligibility: {
+        canApply: eligibility.canApply,
+        reasonCode: eligibility.reasonCode,
+        message: eligibility.reasonCode
+          ? REASON_MESSAGES[eligibility.reasonCode]
+          : null,
+        missing: eligibility.missing || [],
+      },
+
       anem: {
         status: candidate.anem?.status || "not_started",
         anemId: candidate.anem?.anemId || null,
+        bulletinUrl: candidate.anem?.bulletinUrl || null,
         isRegistered: candidate.anem?.status === "registered",
+        archivedBySeniority: !!candidate.anem?.archivedBySeniority,
+      },
+
+      seniorPermission: {
+        status: candidate.seniorPermission?.status || "not_requested",
+        grantedAt: candidate.seniorPermission?.grantedAt || null,
+        autoGranted: !!candidate.seniorPermission?.autoGranted,
       },
     });
   } catch (err) {
+    console.error("getProfile error:", err);
     res.status(500).json({ msg: err.message });
   }
 };
@@ -84,13 +136,46 @@ export const updateProfile = async (req, res) => {
       candidate.desiredPosition = desiredPosition;
     if (desiredJobTypes !== undefined)
       candidate.desiredJobTypes = desiredJobTypes;
-    if (dateOfBirth !== undefined) candidate.dateOfBirth = dateOfBirth;
     if (bio !== undefined) candidate.bio = bio;
     if (gender !== undefined) candidate.gender = gender;
-    if (autoriserProposition !== undefined)
-      candidate.autoriserProposition = autoriserProposition;
     if (links !== undefined) candidate.links = links;
 
+    // --- Date of birth: locked once it matches the official ANEM value ---
+    if (dateOfBirth !== undefined) {
+      const officialDob = candidate.anem?.officialDateOfBirth;
+      const isLocked =
+        candidate.dateOfBirthLocked === true ||
+        (officialDob &&
+          candidate.dateOfBirth &&
+          new Date(officialDob).getTime() ===
+            new Date(candidate.dateOfBirth).getTime());
+
+      if (isLocked) {
+        return res.status(403).json({
+          msg: "Votre date de naissance a été validée officiellement et ne peut plus être modifiée.",
+          code: "DOB_LOCKED",
+        });
+      }
+
+      const dob = new Date(dateOfBirth);
+      if (isNaN(dob.getTime()) || dob > new Date()) {
+        return res.status(400).json({ msg: "Date de naissance invalide." });
+      }
+      candidate.dateOfBirth = dob;
+    }
+
+    // --- autoriserProposition gated by rechercheActif ---
+    if (autoriserProposition !== undefined) {
+      if (autoriserProposition === true && !candidate.rechercheActif) {
+        return res.status(403).json({
+          msg: "Activez d'abord votre statut de recherche d'emploi pour autoriser les propositions.",
+          code: "RECHERCHE_ACTIF_OFF",
+        });
+      }
+      candidate.autoriserProposition = !!autoriserProposition;
+    }
+
+    const resolved = await resolveCandidateEligibility(candidate);
     await candidate.save();
 
     const user = await User.findById(userId);
@@ -100,8 +185,12 @@ export const updateProfile = async (req, res) => {
       msg: "Profil mis à jour ✅",
       candidate,
       completion,
+      ageStatus: candidate.ageStatus,
+      dateOfBirthLocked: !!candidate.dateOfBirthLocked,
+      eligibility: resolved.eligibility,
     });
   } catch (err) {
+    console.error("updateProfile error:", err);
     res.status(500).json({ msg: err.message });
   }
 };
@@ -518,11 +607,9 @@ export const addToFavorites = async (req, res) => {
     const { offerId } = req.params;
     const userId = req.user.id;
 
-    const offerExists = await Offer.exists({
-      _id: offerId,
-      actif: true,
-      validationStatus: "approved",
-    });
+    const offerExists = await Offer.exists(
+      Offer.publicFilter({ _id: offerId }),
+    );
     if (!offerExists) {
       return res.status(404).json({ msg: "Offre introuvable ou inactive." });
     }
@@ -648,18 +735,27 @@ export const applyToOffer = async (req, res) => {
       return res.status(404).json({ msg: "Profil introuvable." });
     }
 
-    if (!user.emailVerified) {
-      return res.status(403).json({
-        msg: "Email non vérifié.",
-        code: "EMAIL_NOT_VERIFIED",
-      });
-    }
-
     const completion = calculateProfileCompletion(candidate, user);
-    if (!completion.canApply) {
-      return res.status(400).json({
-        msg: "Profil incomplet.",
-        missing: completion.missingForApplication,
+    const eligibility = await getFullEligibility(candidate, user, completion);
+
+    if (!eligibility.canApply) {
+      const statusByReason = {
+        EMAIL_NOT_VERIFIED: 403,
+        PROFILE_INCOMPLETE: 400,
+        UNDERAGE_LOCKED: 403,
+        AGE_BLOCKED: 403,
+        ANEM_REQUIRED: 403,
+        ANEM_PENDING: 403,
+        SENIOR_PERMISSION_REQUIRED: 403,
+        SENIOR_PERMISSION_PENDING: 403,
+        RECHERCHE_ACTIF_OFF: 403,
+      };
+      return res.status(statusByReason[eligibility.reasonCode] || 403).json({
+        msg:
+          REASON_MESSAGES[eligibility.reasonCode] ||
+          "Vous ne pouvez pas postuler.",
+        code: eligibility.reasonCode,
+        missing: eligibility.missing || undefined,
       });
     }
 
@@ -669,134 +765,121 @@ export const applyToOffer = async (req, res) => {
     }
 
     const offer = await Offer.findById(offreId);
-    if (!offer || !offer.actif || offer.validationStatus !== "approved") {
+    if (
+      !offer ||
+      !offer.actif ||
+      offer.validationStatus !== "approved" ||
+      offer.isDeletedByRecruiter ||
+      offer.isRecruiterDeleted
+    ) {
       return res
         .status(400)
         .json({ msg: "Cette offre n'est plus disponible." });
     }
+    if (offer.visibility?.acceptsDirectApplications === false) {
+      return res.status(403).json({
+        msg: "Cette offre n'accepte pas les candidatures directes.",
+        code: "DIRECT_APPLICATIONS_DISABLED",
+      });
+    }
+
+    const { syncNombreCandidatures } =
+      await import("./recruitmentFlowController.js");
 
     let result;
 
     await session.withTransaction(async () => {
+      const company = await Company.findById(offer.companyId).session(session);
+      const snapshot = {
+        titre: offer.titre,
+        entrepriseNom: company?.name || "Entreprise",
+        companyId: offer.companyId,
+        location: offer.wilaya,
+        wilaya: offer.wilaya,
+        salaryMin: offer.salaryMin,
+        salaryMax: offer.salaryMax,
+        type: offer.type,
+        domaine: offer.domaine,
+      };
+
       const existingApp = await Application.findOne({
         offerId: offreId,
         candidateId: candidate._id,
       }).session(session);
 
       if (existingApp) {
-        const activeStatuses = [
-          "envoyee",
-          "en_cours",
-          "entretien",
-          "retenue",
-          "embauchee",
-          "non_retenue",
-        ];
+        const s = existingApp.candidateStatus;
 
-        if (activeStatuses.includes(existingApp.candidateStatus)) {
+        if (s === "non_retenue") {
+          throw {
+            status: 409,
+            msg: "Votre candidature a déjà été étudiée et n'a pas été retenue. Vous ne pouvez plus postuler à cette offre.",
+            code: "APPLICATION_REJECTED",
+          };
+        }
+        if (s === "retiree") {
+          throw {
+            status: 409,
+            msg: "Vous avez retiré votre candidature alors que le recruteur l'avait déjà consultée. Cette offre est définitivement clôturée pour vous.",
+            code: "APPLICATION_WITHDRAWN",
+          };
+        }
+        if (s === "embauchee") {
+          throw {
+            status: 409,
+            msg: "Vous avez déjà été embauché(e) sur cette offre.",
+            code: "ALREADY_HIRED",
+          };
+        }
+        if (s !== "cancelled") {
           throw {
             status: 400,
-            msg: "Vous avez déjà une candidature active pour cette offre.",
+            msg: "Vous avez déjà une candidature en cours pour cette offre.",
+            code: "APPLICATION_ACTIVE",
           };
         }
 
-        if (["cancelled", "retiree"].includes(existingApp.candidateStatus)) {
-          if (offer.allowRepostulation === false) {
-            throw {
-              status: 403,
-              msg: "L'employeur n'accepte pas les repostulations pour cette offre.",
-            };
-          }
+        // Seul cas de réouverture : annulation avant lecture par le recruteur
+        existingApp.candidateStatus = "envoyee";
+        existingApp.recruiterStatus = "nouvelle";
+        existingApp.cvUrl = cvUrl;
+        existingApp.coverLetter = coverLetter || "";
+        existingApp.seenByRecruiter = false;
+        existingApp.seenAt = null;
+        existingApp.datePostulation = new Date();
+        existingApp.dateDecision = undefined;
+        existingApp.withdrawReason = undefined;
+        existingApp.withdrawnAt = undefined;
+        existingApp.rejectionMessage = undefined;
+        existingApp.isStarred = false;
+        // si le recruteur avait purgé la candidature annulée de son historique
+        existingApp.deletedByRecruiter = false;
+        existingApp.deletedByRecruiterAt = undefined;
+        existingApp.offerSnapshot = snapshot;
+        existingApp.statusHistory.push({
+          candidateStatus: "envoyee",
+          recruiterStatus: "nouvelle",
+          changedBy: userId,
+          changedAt: new Date(),
+          note: "Nouvelle candidature après annulation avant lecture",
+        });
 
-          if (existingApp.repostulationCount >= offer.maxRepostulations) {
-            throw {
-              status: 403,
-              msg: `Vous avez atteint le nombre maximum de repostulations (${offer.maxRepostulations}) pour cette offre.`,
-            };
-          }
+        await existingApp.save({ session });
 
-          const cooldownMs =
-            offer.repostulationCooldownDays * 24 * 60 * 60 * 1000;
-          const lastPostulationDate =
-            existingApp.datePostulation || existingApp.createdAt;
+        await Offer.findByIdAndUpdate(
+          offreId,
+          { $inc: { candidaturesRecues: 1 } },
+          { session },
+        );
+        await syncNombreCandidatures(offreId, session);
 
-          if (new Date() - new Date(lastPostulationDate) < cooldownMs) {
-            const remainingDays = Math.ceil(
-              (cooldownMs - (new Date() - new Date(lastPostulationDate))) /
-                (1000 * 60 * 60 * 24),
-            );
-            throw {
-              status: 403,
-              msg: `Vous devez attendre encore ${remainingDays} jour(s) avant de postuler à nouveau à cette offre.`,
-            };
-          }
-
-          const wasWithdrawn = existingApp.candidateStatus === "retiree";
-
-          existingApp.candidateStatus = "envoyee";
-          existingApp.recruiterStatus = "nouvelle";
-          existingApp.cvUrl = cvUrl;
-          existingApp.coverLetter = coverLetter || "";
-          existingApp.seenByRecruiter = false;
-          existingApp.seenAt = null;
-          existingApp.datePostulation = new Date();
-          existingApp.isRepostulation = true;
-          existingApp.repostulationCount += 1;
-          existingApp.withdrawReason = undefined;
-          existingApp.withdrawnAt = undefined;
-          existingApp.rejectionMessage = undefined;
-          existingApp.dateDecision = undefined;
-
-          const company = await Company.findById(offer.companyId).session(
-            session,
-          );
-          existingApp.offerSnapshot = {
-            titre: offer.titre,
-            entrepriseNom: company?.name || "Entreprise",
-            companyId: offer.companyId,
-            location: offer.wilaya,
-            wilaya: offer.wilaya,
-            salaryMin: offer.salaryMin,
-            salaryMax: offer.salaryMax,
-            type: offer.type,
-            domaine: offer.domaine,
-          };
-
-          existingApp.statusHistory.push({
-            candidateStatus: "envoyee",
-            recruiterStatus: "nouvelle",
-            changedBy: userId,
-            note: wasWithdrawn
-              ? "Repostulation après retrait"
-              : "Nouvelle postulation après annulation",
-          });
-
-          await existingApp.save({ session });
-
-          // Repostulation : PAS de +1 sur candfidaturesRecues (historique).
-          // On recompte nombreCandidatures (actives) proprement.
-          const activeCount = await Application.countDocuments({
-            offerId: offreId,
-            candidateStatus: {
-              $in: ["envoyee", "en_cours", "entretien", "retenue"],
-            },
-          }).session(session);
-          await Offer.findByIdAndUpdate(
-            offreId,
-            { nombreCandidatures: activeCount },
-            { session },
-          );
-
-          result = {
-            msg: "Candidature envoyée avec succès ✅",
-            applicationId: existingApp._id,
-            reactivated: true,
-          };
-          return;
-        }
+        result = {
+          msg: "Candidature envoyée avec succès ✅",
+          applicationId: existingApp._id,
+          reactivated: true,
+        };
+        return;
       }
-
-      const company = await Company.findById(offer.companyId).session(session);
 
       const newApplication = new Application({
         offerId: offreId,
@@ -806,39 +889,17 @@ export const applyToOffer = async (req, res) => {
         candidateStatus: "envoyee",
         recruiterStatus: "nouvelle",
         source: "direct",
-        isRepostulation: false,
-        repostulationCount: 0,
-        offerSnapshot: {
-          titre: offer.titre,
-          entrepriseNom: company?.name || "Entreprise",
-          companyId: offer.companyId,
-          location: offer.wilaya,
-          wilaya: offer.wilaya,
-          salaryMin: offer.salaryMin,
-          salaryMax: offer.salaryMax,
-          type: offer.type,
-          domaine: offer.domaine,
-        },
+        offerSnapshot: snapshot,
       });
 
       await newApplication.save({ session });
 
-      // NOUVELLE candidature : +1 historique + recompute actif.
-      const activeCount = await Application.countDocuments({
-        offerId: offreId,
-        candidateStatus: {
-          $in: ["envoyee", "en_cours", "entretien", "retenue"],
-        },
-      }).session(session);
-
       await Offer.findByIdAndUpdate(
         offreId,
-        {
-          nombreCandidatures: activeCount,
-          $inc: { candidaturesRecues: 1 },
-        },
+        { $inc: { candidaturesRecues: 1 } },
         { session },
       );
+      await syncNombreCandidatures(offreId, session);
 
       result = {
         msg: "Candidature envoyée avec succès ✅",
@@ -846,14 +907,43 @@ export const applyToOffer = async (req, res) => {
       };
     });
 
+    // Real-time: prévenir le recruteur propriétaire de l'offre
+    try {
+      const Recruiter = (await import("../models/Recruiter.js")).default;
+      const owner = await Recruiter.findById(offer.recruteurId).select(
+        "userId",
+      );
+      if (owner?.userId) {
+        await Notification.create({
+          userId: owner.userId,
+          message: `Nouvelle candidature reçue pour "${offer.titre}".`,
+          type: "info",
+          meta: {
+            category: "application",
+            applicationId: result.applicationId,
+          },
+        });
+        const { emitApplicationNew } =
+          await import("../services/socketEvents.js");
+        emitApplicationNew(owner.userId.toString(), {
+          _id: result.applicationId,
+          offerId: offer._id,
+          offerTitle: offer.titre,
+        });
+      }
+    } catch (notifyErr) {
+      console.error("Recruiter notification failed:", notifyErr.message);
+    }
+
     res.json(result);
   } catch (err) {
     if (err.status) {
-      return res.status(err.status).json({ msg: err.msg });
+      return res.status(err.status).json({ msg: err.msg, code: err.code });
     }
     if (err.code === 11000) {
-      return res.status(400).json({
+      return res.status(409).json({
         msg: "Vous avez déjà une candidature pour cette offre.",
+        code: "DUPLICATE_APPLICATION",
       });
     }
     res.status(500).json({ msg: err.message });
@@ -864,7 +954,10 @@ export const applyToOffer = async (req, res) => {
 
 export const getCandidateStats = async (req, res) => {
   try {
-    const candidate = await Candidate.findOne({ userId: req.user.id });
+    const candidate = await Candidate.findOne({ userId: req.user.id }).populate(
+      "employment.companyId",
+      "name logo",
+    );
     if (!candidate) {
       return res.status(404).json({ msg: "Candidat introuvable" });
     }
@@ -882,6 +975,7 @@ export const getCandidateStats = async (req, res) => {
       viewedApplications,
       upcomingInterviews,
       pendingInterviewResponses,
+      activeStatusRequest,
     ] = await Promise.all([
       Application.countDocuments({ candidateId: candidate._id }),
       Application.aggregate([
@@ -910,23 +1004,26 @@ export const getCandidateStats = async (req, res) => {
         status: "proposed",
         scheduledAt: { $gte: new Date() },
       }),
+      StatusRequest.findOne({
+        candidateId: candidate._id,
+        status: { $in: ["pending", "awaiting_recruiter"] },
+      }).lean(),
     ]);
 
     const statusMap = {};
-    applicationsByStatus.forEach((item) => {
-      statusMap[item._id] = item.count;
-    });
+    applicationsByStatus.forEach((item) => (statusMap[item._id] = item.count));
 
     const responded =
       (statusMap["retenue"] || 0) +
       (statusMap["non_retenue"] || 0) +
-      (statusMap["en_cours"] || 0);
+      (statusMap["en_cours"] || 0) +
+      (statusMap["pending_admin_hire"] || 0) +
+      (statusMap["embauchee"] || 0);
 
     const responseRate =
       totalApplications > 0
         ? Math.round((responded / totalApplications) * 100)
         : 0;
-
     const viewRate =
       totalApplications > 0
         ? Math.round((viewedApplications / totalApplications) * 100)
@@ -935,12 +1032,21 @@ export const getCandidateStats = async (req, res) => {
     const user = await User.findById(req.user.id);
     const profileCompletion = calculateProfileCompletion(candidate, user);
 
+    const resolved = await resolveCandidateEligibility(candidate);
+    if (resolved.mutated) await candidate.save();
+    const eligibility = await getFullEligibility(
+      candidate,
+      user,
+      profileCompletion,
+    );
+
+    /* ---------------- SUGGESTIONS ---------------- */
     const suggestions = [];
 
     if (!user.emailVerified) {
       suggestions.push({
         type: "critical",
-        priority: 1,
+        priority: 0,
         message: "Confirmez votre email pour pouvoir postuler",
         action: "verify_email",
         icon: "mail",
@@ -957,11 +1063,105 @@ export const getCandidateStats = async (req, res) => {
       });
     }
 
-    // --- Suggestions "bare minimum" pour postuler ---
+    if ((statusMap["retenue"] || 0) > 0) {
+      suggestions.push({
+        type: "urgent",
+        priority: 0,
+        message: `${statusMap["retenue"]} proposition(s) d'embauche à traiter`,
+        action: "view_applications",
+        icon: "zap",
+      });
+    }
+
+    // Eligibility-driven suggestions
+    switch (eligibility.reasonCode) {
+      case "UNDERAGE_LOCKED": {
+        const reachedAt = getMinAgeReachedAt(
+          candidate.dateOfBirth,
+          resolved.settings.minAge,
+        );
+        const days = reachedAt
+          ? Math.max(
+              0,
+              Math.ceil((reachedAt.getTime() - Date.now()) / 86400000),
+            )
+          : null;
+        suggestions.push({
+          type: "critical",
+          priority: 1,
+          message: `Vous n'avez pas encore l'âge légal pour postuler${
+            days !== null ? ` (encore ${days} jour(s))` : ""
+          }`,
+          action: "view_anem",
+          icon: "user",
+        });
+        break;
+      }
+      case "AGE_BLOCKED":
+        suggestions.push({
+          type: "critical",
+          priority: 1,
+          message: "Vous ne pouvez plus postuler à des offres d'emploi",
+          action: "view_anem",
+          icon: "user",
+        });
+        break;
+      case "ANEM_REQUIRED":
+        suggestions.push({
+          type: "critical",
+          priority: 1,
+          message: "Inscrivez-vous à l'ANEM pour pouvoir postuler",
+          action: "view_anem",
+          icon: "file",
+        });
+        break;
+      case "ANEM_PENDING":
+        suggestions.push({
+          type: "important",
+          priority: 2,
+          message: "Votre inscription ANEM est en cours de traitement",
+          action: "view_anem",
+          icon: "file",
+        });
+        break;
+      case "SENIOR_PERMISSION_REQUIRED":
+        suggestions.push({
+          type: "critical",
+          priority: 1,
+          message: "Demandez votre autorisation spéciale pour postuler",
+          action: "view_anem",
+          icon: "file",
+        });
+        break;
+      case "SENIOR_PERMISSION_PENDING":
+        suggestions.push({
+          type: "important",
+          priority: 2,
+          message: "Votre demande d'autorisation est en cours de traitement",
+          action: "view_anem",
+          icon: "file",
+        });
+        break;
+      case "RECHERCHE_ACTIF_OFF":
+        suggestions.push({
+          type: "critical",
+          priority: 1,
+          message: activeStatusRequest
+            ? "Votre demande de réactivation est en cours de traitement"
+            : "Activez votre statut de recherche d'emploi pour postuler",
+          action: "change_status",
+          icon: "zap",
+        });
+        break;
+      default:
+        break;
+    }
+
+    // Profile-completion suggestions
     if (!candidate.telephone) {
       suggestions.push({
         type: "important",
-        priority: 2,
+        priority: 3,
         message: "Ajoutez votre numéro de téléphone",
         action: "field_telephone",
         icon: "user",
@@ -970,7 +1170,7 @@ export const getCandidateStats = async (req, res) => {
     if (!candidate.residence?.wilaya) {
       suggestions.push({
         type: "important",
-        priority: 2,
+        priority: 3,
         message: "Indiquez votre wilaya de résidence",
         action: "field_wilaya",
         icon: "user",
@@ -995,7 +1195,6 @@ export const getCandidateStats = async (req, res) => {
       });
     }
 
-    // --- Suggestions "profil 100%" (nice to have) ---
     if (candidate.telephone && candidate.residence?.wilaya) {
       if (!candidate.profilePicture) {
         suggestions.push({
@@ -1067,21 +1266,60 @@ export const getCandidateStats = async (req, res) => {
         pendingResponse: pendingInterviewResponses,
       },
       favorites: candidate.favoris.length,
-      rates: {
-        response: responseRate,
-        view: viewRate,
+      rates: { response: responseRate, view: viewRate },
+
+      age: resolved.age ? Math.floor(resolved.age) : null,
+      ageStatus: candidate.ageStatus,
+      ageSettings: resolved.settings,
+
+      rechercheActif: candidate.rechercheActif,
+      isWorking: candidate.isWorking,
+      employment: candidate.isWorking
+        ? {
+            companyName:
+              candidate.employment?.companyId?.name ||
+              candidate.employment?.companyNameSnapshot,
+            companyLogo: candidate.employment?.companyId?.logo || null,
+            recruiterName:
+              candidate.employment?.hiredByRecruiterNameSnapshot || null,
+            hiredAt: candidate.employment?.hiredAt || null,
+          }
+        : null,
+
+      activeStatusRequest: activeStatusRequest
+        ? {
+            _id: activeStatusRequest._id,
+            type: activeStatusRequest.type,
+            status: activeStatusRequest.status,
+            createdAt: activeStatusRequest.createdAt,
+          }
+        : null,
+
+      eligibility: {
+        canApply: eligibility.canApply,
+        reasonCode: eligibility.reasonCode,
+        message: eligibility.reasonCode
+          ? REASON_MESSAGES[eligibility.reasonCode]
+          : null,
       },
+
       anem: {
         status: candidate.anem?.status || "not_started",
         anemId: candidate.anem?.anemId || null,
         isRegistered: candidate.anem?.status === "registered",
+        statusMessage: null,
       },
+      seniorPermission: {
+        status: candidate.seniorPermission?.status || "not_requested",
+      },
+
       completion: profileCompletion,
       suggestions,
       cvCount: candidate.cvs.length,
       skillCount: candidate.skills.length,
     });
   } catch (err) {
+    console.error("getCandidateStats error:", err);
     res.status(500).json({ msg: err.message });
   }
 };
@@ -1184,16 +1422,17 @@ export const getRecommendedOffers = async (req, res) => {
     if (!candidate) {
       return res.status(404).json({ msg: "Profil candidat introuvable" });
     }
+    const resolvedRec = await resolveCandidateEligibility(candidate);
+    if (resolvedRec.mutated) await candidate.save();
+    if (["underage_locked", "blocked"].includes(candidate.ageStatus)) {
+      return res.json([]);
+    }
 
     const appliedOfferIds = await Application.find({
       candidateId: candidate._id,
     }).distinct("offerId");
 
-    const baseQuery = {
-      actif: true,
-      validationStatus: "approved",
-      _id: { $nin: appliedOfferIds },
-    };
+    const baseQuery = Offer.publicFilter({ _id: { $nin: appliedOfferIds } });
 
     const candidateSkills = [];
 
@@ -1386,8 +1625,19 @@ export const finalizeAccount = async (req, res) => {
     if (isNaN(dob.getTime()) || dob > new Date()) {
       return res.status(400).json({ msg: "Date de naissance invalide." });
     }
+    const { getCandidateAgeSettings } =
+      await import("../utils/candidateEligibility.js");
+    const { minAge } = await getCandidateAgeSettings();
     const age = (Date.now() - dob.getTime()) / (365.25 * 24 * 60 * 60 * 1000);
-    if (age < 15 || age > 100) {
+
+    if (age < minAge) {
+      return res.status(403).json({
+        msg: `Vous devez avoir au moins ${minAge} ans pour utiliser la plateforme.`,
+        code: "UNDERAGE",
+        minAge,
+      });
+    }
+    if (age > 120) {
       return res.status(400).json({ msg: "Date de naissance invalide." });
     }
 
@@ -1396,8 +1646,16 @@ export const finalizeAccount = async (req, res) => {
       candidate = new Candidate({ userId: req.user.id });
     }
 
+    if (candidate.dateOfBirthLocked) {
+      return res.status(403).json({
+        msg: "Votre date de naissance a déjà été validée et ne peut plus être modifiée.",
+        code: "DOB_LOCKED",
+      });
+    }
+
     candidate.dateOfBirth = dob;
     candidate.gender = gender;
+    await resolveCandidateEligibility(candidate);
     await candidate.save();
 
     res.json({ msg: "Compte finalisé avec succès ✅", isFinalized: true });

@@ -49,11 +49,14 @@ export const validators = {
         }
         const age =
           (Date.now() - dob.getTime()) / (365.25 * 24 * 60 * 60 * 1000);
-        if (age < 15 || age > 100) {
-          throw new Error("L'âge doit être compris entre 15 et 100 ans");
+        // The minimum legal age is enforced dynamically in the controller
+        // (it comes from SystemSettings). Here we only do a sanity check.
+        if (age > 120) {
+          throw new Error("Date de naissance invalide");
         }
         return true;
       }),
+
     body("gender")
       .if(body("role").equals("candidat"))
       .isIn(["homme", "femme"])

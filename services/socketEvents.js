@@ -8,7 +8,15 @@ const safeGetIO = () => {
   }
 };
 
-/* ─────────────── NOTIFICATIONS ─────────────── */
+/* ─────────── Générique ─────────── */
+
+export const emitToUser = (userId, event, payload = {}) => {
+  const io = safeGetIO();
+  if (!io || !userId) return;
+  io.to(`user:${userId.toString()}`).emit(event, payload);
+};
+
+/* ─────────── Notifications ─────────── */
 
 export const emitNotification = (userId, notification) => {
   const io = safeGetIO();
@@ -30,8 +38,7 @@ export const emitNotificationCount = async (userId) => {
   io.to(`user:${userId}`).emit("notification:count", { count });
 };
 
-/* ─────────────── MESSAGES ─────────────── */
-// Payload TOUJOURS normalisé : { conversationId, message, ...meta }
+/* ─────────── Messagerie ─────────── */
 
 export const emitNewMessage = (conversationId, message, meta = {}) => {
   const io = safeGetIO();
@@ -73,10 +80,20 @@ export const emitConversationReopened = (conversationId, data = {}) => {
   });
 };
 
-/* ─────────────── INTERVIEWS ─────────────── */
-// Deux canaux :
-//  - user:${userId}         → pour les dashboards (listes)
-//  - conversation:${convId} → pour patcher la carte dans le chat en direct
+/**
+ * Les deux fonctions ci-dessous existent parce qu'un utilisateur n'est dans la
+ * room `conversation:<id>` que s'il a le chat ouvert. Pour qu'il voie une
+ * fermeture/réouverture depuis la liste, il faut aussi viser sa room perso.
+ */
+export const emitConversationClosedToUser = (userId, data = {}) => {
+  emitToUser(userId, "conversation:closed", data);
+};
+
+export const emitConversationReopenedToUser = (userId, data = {}) => {
+  emitToUser(userId, "conversation:reopened", data);
+};
+
+/* ─────────── Entretiens ─────────── */
 
 export const emitInterviewUpdate = (userId, interview) => {
   const io = safeGetIO();
@@ -90,7 +107,6 @@ export const emitInterviewNew = (userId, interview) => {
   io.to(`user:${userId}`).emit("interview:new", interview);
 };
 
-// Patch de la carte d'entretien dans une conversation (les deux participants)
 export const emitInterviewCardUpdate = (conversationId, interview) => {
   const io = safeGetIO();
   if (!io) return;
@@ -100,7 +116,7 @@ export const emitInterviewCardUpdate = (conversationId, interview) => {
   });
 };
 
-/* ─────────────── APPLICATIONS ─────────────── */
+/* ─────────── Candidatures ─────────── */
 
 export const emitApplicationUpdate = (userId, application) => {
   const io = safeGetIO();
@@ -114,11 +130,7 @@ export const emitApplicationNew = (recruiterId, application) => {
   io.to(`user:${recruiterId}`).emit("application:new", application);
 };
 
-/* ─────────────── TYPING (symétrique) ─────────────── */
-// Déjà relayé nativement par config/socket.js (typing:start / typing:stop).
-// Pas d'émission serveur supplémentaire nécessaire.
-
-/* ─────────────── ADMIN ─────────────── */
+/* ─────────── Admin ─────────── */
 
 export const emitAdminEvent = (eventName, data) => {
   const io = safeGetIO();
@@ -127,6 +139,7 @@ export const emitAdminEvent = (eventName, data) => {
 };
 
 export default {
+  emitToUser,
   emitNotification,
   emitNotificationCount,
   emitNewMessage,
@@ -134,6 +147,8 @@ export default {
   emitUnreadCount,
   emitConversationClosed,
   emitConversationReopened,
+  emitConversationClosedToUser,
+  emitConversationReopenedToUser,
   emitInterviewUpdate,
   emitInterviewNew,
   emitInterviewCardUpdate,
